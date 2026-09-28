@@ -36,6 +36,20 @@ fn test_config(fallback_ns: &str) -> MudzConfig {
 /// often the opportunistic DoT probe ran.
 async fn spawn_tcp_dns_upstream()
 -> (SocketAddr, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    spawn_tcp_dns_upstream_with(false).await
+}
+
+/// Like [`spawn_tcp_dns_upstream`], but the server closes each connection
+/// after answering one query, the way a server treats an idle connection
+/// under RFC 7766 section 6.2.3.
+async fn spawn_closing_tcp_dns_upstream()
+-> (SocketAddr, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    spawn_tcp_dns_upstream_with(true).await
+}
+
+async fn spawn_tcp_dns_upstream_with(
+    close_after_reply: bool,
+) -> (SocketAddr, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let tls_probes = Arc::new(AtomicUsize::new(0));
@@ -48,6 +62,7 @@ async fn spawn_tcp_dns_upstream()
             tokio::spawn(handle_tcp_dns_connection(
                 socket,
                 Arc::clone(&counter),
+                close_after_reply,
             ));
         }
     });
@@ -57,6 +72,7 @@ async fn spawn_tcp_dns_upstream()
 async fn handle_tcp_dns_connection(
     mut socket: tokio::net::TcpStream,
     tls_probes: Arc<AtomicUsize>,
+    close_after_reply: bool,
 ) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -102,6 +118,11 @@ async fn handle_tcp_dns_connection(
             return;
         }
         socket.flush().await.ok();
+        if close_after_reply {
+            // Dropping the socket sends a clean FIN, which the client must
+            // treat as an idle close rather than a transport failure.
+            return;
+        }
     }
 }
 
@@ -311,6 +332,66 @@ async fn test_forced_tcp_scheme_resolves_over_tcp() {
     server.abort();
 }
 
+/// A peer closing an idle TCP stream (RFC 7766 section 6.2.3) is normal,
+/// not a transport failure: the group must keep the same transport (no
+/// recreation, no retry cooldown) and the next request must reconnect
+/// transparently.
+#[tokio::test]
+async fn test_idle_tcp_close_reconnects_without_recreation() {
+    let (addr, server, _tls_probes) = spawn_closing_tcp_dns_upstream().await;
+    let group = DnsGroup::new(
+        "test".to_string(),
+        vec![format!("tcp://{addr}")],
+        false,
+        false,
+        None,
+        DohOptions::default(),
+    );
+    assert!(group.ensure_transports().await);
+    let original = {
+        let state = group.state.read().await;
+        Arc::clone(&state.tcp_transports[0])
+    };
+
+    let query =
+        DnsPacket::new_query("first.example", DnsType::A).expect("query");
+    let resp = group.request(query).await.expect("first request");
+    assert_eq!(resp.header.rcode, DnsResponseCode::NoError);
+
+    // Wait until the receive loop observed the server's FIN.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !original.recv_task_finished() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the receive loop did not observe the peer close"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !original.is_broken(),
+        "an idle peer close must not mark the transport broken"
+    );
+
+    // The next request must not recreate the transport; it reconnects the
+    // existing one in place.
+    assert!(group.ensure_transports().await);
+    let after = {
+        let state = group.state.read().await;
+        Arc::clone(&state.tcp_transports[0])
+    };
+    assert!(
+        Arc::ptr_eq(&original, &after),
+        "an idle close must not make the group evict and recreate the \
+         transport"
+    );
+
+    let query =
+        DnsPacket::new_query("second.example", DnsType::A).expect("query");
+    let resp = group.request(query).await.expect("second request");
+    assert_eq!(resp.header.rcode, DnsResponseCode::NoError);
+    server.abort();
+}
+
 /// A bare IP address prefers TCP over UDP once the TLS probe fails, matching
 /// the documented TLS -> TCP -> UDP order.
 #[tokio::test]
@@ -363,8 +444,11 @@ async fn test_dot_probe_cached_across_transport_recreation() {
         "the first transport must probe DoT once"
     );
 
-    // The upstream closed the TCP stream (routine idle close): the next
-    // query evicts and recreates the broken transport.
+    // The transport was declared broken (e.g. a fatal read error or a
+    // failed probe): the next query evicts and recreates it. A routine idle
+    // close does *not* take this path (see
+    // `test_idle_tcp_close_reconnects_without_recreation`), so mark it
+    // explicitly here.
     {
         let state = group.state.read().await;
         state.tcp_transports[0].state.mark_broken();

@@ -5,10 +5,15 @@
 //! * The framing decode (`read_frame`) is hermetic: it is generic over any
 //!   `AsyncRead`, verified against an in-memory `tokio::io::duplex` pair and
 //!   edge cases (zero length, EOF mid-body).
+//! * The plain-TCP transport is exercised against local fake upstreams,
+//!   including the peer-initiated idle close (RFC 7766 section 6.2.3) that must
+//!   trigger a transparent reconnect instead of a transport teardown.
 //! * `test_dot_upstream_end_to_end` is a real network exercise against the
 //!   public Alidns DoT endpoint (`223.5.5.5:853`); it is `#[ignore]`d so `cargo
 //!   test` stays hermetic. Run with `cargo test -- --ignored` when network
 //!   access to port 853 is available.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::DnsResponseCode;
@@ -146,6 +151,236 @@ async fn test_tcp_upstream_end_to_end() {
 
     drop(transport);
     server.abort();
+}
+
+// --- reconnecting after a peer-initiated close -----------------------------
+
+/// Serve exactly one framed DNS query on `socket` and return the framed
+/// reply bytes, or `None` if the peer closed early or sent garbage.
+async fn read_one_query_frame(
+    socket: &mut tokio::net::TcpStream,
+) -> Option<Vec<u8>> {
+    let mut prefix = [0u8; 2];
+    socket.read_exact(&mut prefix).await.ok()?;
+    let mut message = vec![0u8; u16::from_be_bytes(prefix) as usize];
+    socket.read_exact(&mut message).await.ok()?;
+    let query = DnsPacket::parse(&message).ok()?;
+    let question = query.first_question()?;
+    let reply = DnsPacket::new_reply(
+        query.header.id,
+        DnsResponseCode::NoError,
+        question.domain.clone(),
+        question.kind,
+        question.class,
+        true,
+    );
+    let bytes = reply.to_bytes();
+    let mut frame = Vec::with_capacity(2 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&bytes);
+    Some(frame)
+}
+
+/// Send one query over `transport` and await its reply.
+async fn send_query_and_receive(
+    transport: &DnsTcpTransport,
+    domain: &str,
+) -> DnsPacket {
+    let query = DnsPacket::new_query(domain, DnsType::A).expect("query");
+    let key = (
+        domain.to_string(),
+        DnsType::A,
+        DnsClass::IN,
+        query.header.id,
+    );
+    let rx = transport
+        .send_query(&query.to_bytes(), &key)
+        .await
+        .expect("send query");
+    tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("upstream reply must not hang")
+        .expect("upstream reply must deliver")
+}
+
+/// Wait until the transport's receive loop has exited (the peer closed).
+async fn wait_for_recv_loop_exit(transport: &DnsTcpTransport) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        {
+            let connection = transport.connection.lock().await;
+            if connection.recv_task.is_finished() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the receive loop did not observe the peer close"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A peer may close an idle connection at any time (RFC 7766 section
+/// 6.2.3). That is a normal close, not a transport failure: the transport
+/// must stay live and the next query must reconnect transparently instead
+/// of letting the group evict and rebuild the transport.
+#[tokio::test]
+async fn test_tcp_reconnects_after_idle_peer_close() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::clone(&connections);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            accepted.fetch_add(1, Ordering::SeqCst);
+            // Answer one query, then close the connection cleanly at the
+            // end of the iteration, as a server does with an idle one.
+            let Some(frame) = read_one_query_frame(&mut socket).await else {
+                return;
+            };
+            if socket.write_all(&frame).await.is_err() {
+                return;
+            }
+            socket.flush().await.ok();
+        }
+    });
+
+    let name = format!("tcp://{server_addr}");
+    let transport = DnsTcpTransport::new_tcp(&name, server_addr, "test")
+        .await
+        .expect("plain TCP connect must succeed");
+
+    let first = send_query_and_receive(&transport, "first.example").await;
+    assert_eq!(first.header.rcode, DnsResponseCode::NoError);
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+    // The server's FIN is read as a clean EOF with no waiter registered:
+    // the transport must stay usable, not be marked broken.
+    wait_for_recv_loop_exit(&transport).await;
+    assert!(
+        !transport.is_broken(),
+        "an idle peer close must not mark the transport broken"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "the transport must not reconnect before the next query"
+    );
+
+    let second = send_query_and_receive(&transport, "second.example").await;
+    assert_eq!(second.header.rcode, DnsResponseCode::NoError);
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "the next query must reconnect after the idle close"
+    );
+    assert!(!transport.is_broken());
+
+    drop(transport);
+    server.abort();
+}
+
+/// A close while a query is in flight loses that response: the transport
+/// must be marked broken so the group recreates it, and the waiter must
+/// fail immediately instead of waiting for the full query timeout.
+#[tokio::test]
+async fn test_tcp_close_with_in_flight_query_marks_broken() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        // Read the query, then close without ever replying.
+        let mut prefix = [0u8; 2];
+        socket.read_exact(&mut prefix).await.ok();
+        let mut message = vec![0u8; u16::from_be_bytes(prefix) as usize];
+        socket.read_exact(&mut message).await.ok();
+        drop(socket);
+    });
+
+    let name = format!("tcp://{server_addr}");
+    let transport = DnsTcpTransport::new_tcp(&name, server_addr, "test")
+        .await
+        .expect("plain TCP connect must succeed");
+    let query = DnsPacket::new_query("example.com", DnsType::A).expect("query");
+    let key = (
+        "example.com".to_string(),
+        DnsType::A,
+        DnsClass::IN,
+        query.header.id,
+    );
+    let rx = transport
+        .send_query(&query.to_bytes(), &key)
+        .await
+        .expect("write must succeed before the peer closes");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let result = tokio::time::timeout_at(deadline, rx)
+        .await
+        .expect("the waiter must fail fast, not wait for the query timeout");
+    assert!(
+        result.is_err(),
+        "the reply channel must close when the peer drops the query"
+    );
+    assert!(
+        transport.is_broken(),
+        "a close with queries in flight must mark the transport broken"
+    );
+
+    server.await.ok();
+}
+
+/// When the reconnect itself fails (nothing listens any more), the
+/// transport must be marked broken so the group replaces it after the
+/// cooldown instead of every later query retrying a dead stream.
+#[tokio::test]
+async fn test_tcp_failed_reconnect_marks_broken() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let frame = read_one_query_frame(&mut socket).await.expect("query");
+        socket.write_all(&frame).await.ok();
+        socket.flush().await.ok();
+        drop(socket);
+        // Refuse every later reconnect.
+        drop(listener);
+    });
+
+    let name = format!("tcp://{server_addr}");
+    let transport = DnsTcpTransport::new_tcp(&name, server_addr, "test")
+        .await
+        .expect("plain TCP connect must succeed");
+    let first = send_query_and_receive(&transport, "first.example").await;
+    assert_eq!(first.header.rcode, DnsResponseCode::NoError);
+    wait_for_recv_loop_exit(&transport).await;
+    assert!(!transport.is_broken());
+
+    let query =
+        DnsPacket::new_query("second.example", DnsType::A).expect("query");
+    let key = (
+        "second.example".to_string(),
+        DnsType::A,
+        DnsClass::IN,
+        query.header.id,
+    );
+    let err = transport
+        .send_query(&query.to_bytes(), &key)
+        .await
+        .expect_err("the reconnect must fail once the listener is gone");
+    assert!(
+        err.to_string().contains("reconnect"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        transport.is_broken(),
+        "a failed reconnect must mark the transport broken for recreation"
+    );
+
+    server.await.ok();
 }
 
 // --- end-to-end over a real DoT server (network-required) ------------------

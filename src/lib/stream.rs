@@ -14,10 +14,18 @@
 //! loop demultiplexes the length-prefixed replies by ID. The shape mirrors
 //! [`super::group::DnsUdpTransport`] so the group's fan-out dispatch, upstream
 //! health tracking, and suspend/resume handling treat every transport alike.
+//!
+//! A peer may close an idle connection at any time (RFC 7766 section 6.2.3),
+//! so a closed stream is not a broken transport: when the receive loop exits
+//! on a clean EOF with no in-flight query, the next `send_query` reconnects
+//! transparently instead of forcing the group to evict and rebuild the
+//! transport.
 
 use std::{
     collections::HashMap,
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -69,6 +77,17 @@ const STREAM_MAX_MESSAGE_SIZE: usize = u16::MAX as usize;
 type PendingKey = (String, DnsType, DnsClass, u16);
 type PendingMap = HashMap<PendingKey, Vec<oneshot::Sender<DnsPacket>>>;
 
+/// Factory that establishes one fresh connection to the upstream. Shared by
+/// the initial connect in [`DnsStreamTransport::new_tcp`] /
+/// [`DnsStreamTransport::new_dot`] and by the transparent reconnect that
+/// [`DnsStreamTransport::send_query`] performs when the peer closed the
+/// stream.
+type StreamConnector<S> = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<S, MudzError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Marks the transport broken when a framed write does not complete. A
 /// failed or cancelled `write_all`/`flush` can leave a partial frame on the
 /// stream, so every later query would be decoded at the wrong offset.
@@ -85,29 +104,16 @@ impl Drop for PoisonWriteOnDrop<'_> {
     }
 }
 
-/// A per-upstream-server framed stream transport that fans out responses to
-/// the correct caller via a background receive loop and oneshot channels,
-/// mirroring `DnsUdpTransport` but over a persistent RFC 7766/7858 stream.
-pub(crate) struct DnsStreamTransport<S> {
-    /// Remote endpoint (used only for error messages).
-    addr: SocketAddr,
-    /// Protocol name for log and error messages ("TCP" or "TLS").
-    protocol: &'static str,
-    /// Shared write half of the stream, guarded by an async mutex so
-    /// concurrent `send_query` calls serialize their framing writes.
-    writer: Arc<AsyncMutex<WriteHalf<S>>>,
-    /// Waiters keyed by the rewritten wire transaction ID.
-    pending: Arc<Mutex<PendingMap>>,
-    /// Fail-cooldown-retry state shared with `recv_loop`, and consulted by
-    /// the group's fan-out to gate, record, and evict this upstream.
-    pub(crate) state: Arc<UpstreamState>,
-    /// Handle to the background `recv_loop` task; its liveness is the
-    /// transport's liveness (recv_loop only exits on a fatal read error or a
-    /// panic — in both cases the transport can dispatch nothing more).
+/// One live connection: the shareable write half plus the background receive
+/// loop that owns the read half. Replaced as a unit when the peer closed the
+/// stream (or the receive loop exited), so a later query can reconnect
+/// without the group dropping and recreating the transport.
+struct StreamConnection<S> {
+    writer: WriteHalf<S>,
     recv_task: tokio::task::JoinHandle<()>,
 }
 
-impl<S> Drop for DnsStreamTransport<S> {
+impl<S> Drop for StreamConnection<S> {
     fn drop(&mut self) {
         // The receive loop owns the read half and the pending map. Dropping a
         // `JoinHandle` does not cancel the task, so without this abort an
@@ -117,25 +123,45 @@ impl<S> Drop for DnsStreamTransport<S> {
     }
 }
 
+/// A per-upstream-server framed stream transport that fans out responses to
+/// the correct caller via a background receive loop and oneshot channels,
+/// mirroring `DnsUdpTransport` but over a persistent RFC 7766/7858 stream.
+pub(crate) struct DnsStreamTransport<S> {
+    /// Remote endpoint (used only for error messages).
+    addr: SocketAddr,
+    /// Protocol name for log and error messages ("TCP" or "TLS").
+    protocol: &'static str,
+    /// Establishes a fresh stream when the current connection is gone.
+    connector: StreamConnector<S>,
+    /// Current connection. The async mutex serializes framed writes and the
+    /// reconnect that swaps the stream, so a frame is never written to the
+    /// previous connection while a new one is being installed.
+    connection: AsyncMutex<StreamConnection<S>>,
+    /// Waiters keyed by the rewritten wire transaction ID.
+    pending: Arc<Mutex<PendingMap>>,
+    /// Fail-cooldown-retry state shared with `recv_loop`, and consulted by
+    /// the group's fan-out to gate, record, and evict this upstream.
+    pub(crate) state: Arc<UpstreamState>,
+}
+
 impl<S> DnsStreamTransport<S>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    /// Split `stream` and spawn the receive loop that owns the read half.
+    /// Install `stream` and spawn the receive loop that owns its read half.
     fn from_stream(
         addr: SocketAddr,
         nameserver: &str,
         group_name: &str,
         protocol: &'static str,
+        connector: StreamConnector<S>,
         stream: S,
     ) -> Self {
-        let (read_half, write_half) = split(stream);
         let pending: Arc<Mutex<PendingMap>> =
             Arc::new(Mutex::new(HashMap::new()));
         let state = Arc::new(UpstreamState::new(nameserver, group_name));
-
-        let recv_task = tokio::spawn(Self::recv_loop(
-            read_half,
+        let connection = AsyncMutex::new(Self::spawn_connection(
+            stream,
             Arc::clone(&pending),
             Arc::clone(&state),
             protocol,
@@ -144,25 +170,89 @@ where
         Self {
             addr,
             protocol,
-            writer: Arc::new(AsyncMutex::new(write_half)),
+            connector,
+            connection,
             pending,
             state,
+        }
+    }
+
+    /// Split `stream` and spawn the receive loop that owns the read half.
+    fn spawn_connection(
+        stream: S,
+        pending: Arc<Mutex<PendingMap>>,
+        state: Arc<UpstreamState>,
+        protocol: &'static str,
+    ) -> StreamConnection<S> {
+        let (read_half, write_half) = split(stream);
+        let recv_task =
+            tokio::spawn(Self::recv_loop(read_half, pending, state, protocol));
+        StreamConnection {
+            writer: write_half,
             recv_task,
         }
     }
 
-    /// Whether this transport can still dispatch upstream responses. True
-    /// when the receive loop marked the transport broken on a fatal read
-    /// error, or when the receive loop task has finished for any other reason
-    /// (e.g. a panic) — `recv_loop` only exits on those two events, so
-    /// `JoinHandle::is_finished` is a reliable liveness signal.
+    /// Whether the group must evict and recreate this transport. A
+    /// connection the peer closed is **not** broken: the next
+    /// [`Self::send_query`] reconnects it in place, so a normal RFC 7766
+    /// idle close never costs a group-level recreation. Only permanent
+    /// failures (a fatal read error, a failed probe, a failed reconnect, or
+    /// a write that left a partial frame) mark the transport broken.
     pub(crate) fn is_broken(&self) -> bool {
-        self.state.is_broken() || self.recv_task.is_finished()
+        self.state.is_broken()
+    }
+
+    /// Establish a fresh connection and replace the (exited) one. The
+    /// caller holds the connection lock, so no write can be in flight on
+    /// the stream being replaced.
+    async fn reconnect(
+        &self,
+        connection: &mut StreamConnection<S>,
+    ) -> Result<(), MudzError> {
+        log::debug!(
+            "{} upstream '{}' in group '{}' reconnecting",
+            self.protocol,
+            self.state.name(),
+            self.state.group()
+        );
+        let stream = match (self.connector)().await {
+            Ok(stream) => stream,
+            Err(e) => {
+                log::warn!(
+                    "{} reconnect to upstream '{}' in group '{}' failed: {e}",
+                    self.protocol,
+                    self.state.name(),
+                    self.state.group()
+                );
+                // The transport cannot answer any more; mark it broken so
+                // the group evicts and recreates it after the cooldown.
+                self.state.mark_broken();
+                return Err(MudzError::new(
+                    ErrorKind::Bug,
+                    format!(
+                        "Failed to reconnect {} transport to {}: {e}",
+                        self.protocol, self.addr
+                    ),
+                ));
+            }
+        };
+        *connection = Self::spawn_connection(
+            stream,
+            Arc::clone(&self.pending),
+            Arc::clone(&self.state),
+            self.protocol,
+        );
+        Ok(())
     }
 
     /// Write one framed DNS query and register a waiter keyed by a fresh
     /// random transaction ID, exactly like `DnsUdpTransport::send_query` so
     /// concurrent same-question/ID queries are never cross-delivered.
+    ///
+    /// A connection whose receive loop has exited is reconnected first, so
+    /// a peer-initiated idle close (RFC 7766 section 6.2.3) is invisible to
+    /// the caller.
     pub(crate) async fn send_query(
         &self,
         bytes: &[u8],
@@ -185,6 +275,23 @@ where
                 ),
             ));
         }
+
+        // Hold the connection lock across the reconnect, waiter
+        // registration, and write: a reconnect swaps the stream the frame
+        // is written to, so it must not race another writer.
+        let mut connection = self.connection.lock().await;
+        if connection.recv_task.is_finished() {
+            // The peer closed the stream (possibly while idle, which is
+            // normal) or the receive loop died. Any waiter registered on
+            // the old connection can never be answered, so fail it now;
+            // then reconnect before writing.
+            self.pending
+                .lock()
+                .expect("pending map lock poisoned")
+                .clear();
+            self.reconnect(&mut connection).await?;
+        }
+
         let mut wire_key: PendingKey = (key.0.clone(), key.1, key.2, 0);
         let mut rx = None;
         while rx.is_none() {
@@ -205,7 +312,6 @@ where
         frame.extend_from_slice(&(buf.len() as u16).to_be_bytes());
         frame.extend_from_slice(&buf);
 
-        let mut writer = self.writer.lock().await;
         // A failed or cancelled write can leave a partial frame on the
         // stream; every later query would then be decoded at the wrong
         // offset. Mark the transport broken unless the whole frame was
@@ -215,8 +321,8 @@ where
             armed: true,
         };
         let write_result = tokio::time::timeout(STREAM_WRITE_TIMEOUT, async {
-            writer.write_all(&frame).await?;
-            writer.flush().await
+            connection.writer.write_all(&frame).await?;
+            connection.writer.flush().await
         })
         .await;
         match write_result {
@@ -259,8 +365,14 @@ where
     /// waiter(s) registered under its transaction ID. A periodic tick prunes
     /// waiters whose response never arrived (their `rx` was dropped, i.e. the
     /// caller timed out) so the pending map does not grow without bound while
-    /// the stream stays open; any read error tears down the stream and marks
-    /// the transport broken, matching `DnsUdpTransport::recv_loop`.
+    /// the stream stays open.
+    ///
+    /// A clean EOF with no in-flight query is a peer-initiated idle close
+    /// (RFC 7766 section 6.2.3), which is normal: the loop exits without
+    /// marking the transport broken and the next `send_query` reconnects.
+    /// Any other read error (or an EOF while queries are still waiting, since
+    /// their responses were lost) tears the connection down and marks the
+    /// transport broken, matching `DnsUdpTransport::recv_loop`.
     async fn recv_loop(
         mut read_half: ReadHalf<S>,
         pending: Arc<Mutex<PendingMap>>,
@@ -305,6 +417,31 @@ where
                             }
                         }
                         Err(e) => {
+                            let mut waiters = pending
+                                .lock()
+                                .expect("pending map lock poisoned");
+                            // Waiters whose caller already gave up (their
+                            // receiver was dropped) can never be answered;
+                            // they must not turn a normal idle close into a
+                            // transport failure.
+                            waiters.retain(|_, senders| {
+                                senders.retain(|s| !s.is_closed());
+                                !senders.is_empty()
+                            });
+                            if e.kind()
+                                == std::io::ErrorKind::UnexpectedEof
+                                && waiters.is_empty()
+                            {
+                                log::debug!(
+                                    "{} upstream '{}' in group '{}' closed \
+                                     the idle connection; the next query \
+                                     will reconnect",
+                                    protocol,
+                                    state.name(),
+                                    state.group()
+                                );
+                                break;
+                            }
                             log::debug!(
                                 "{} receive loop for upstream '{}' in group \
                                  '{}' exiting: {e}",
@@ -317,10 +454,7 @@ where
                             // waiter immediately instead of letting each one
                             // wait for the full per-query timeout on a
                             // stream that can never answer again.
-                            pending
-                                .lock()
-                                .expect("pending map lock poisoned")
-                                .clear();
+                            waiters.clear();
                             break;
                         }
                     }
@@ -339,6 +473,37 @@ where
     }
 }
 
+/// Factory for a plain DNS-over-TCP connection (RFC 7766). Used for the
+/// initial connect and for every reconnect after the peer closed the stream.
+fn tcp_connector(addr: SocketAddr) -> StreamConnector<TcpStream> {
+    Arc::new(move || {
+        Box::pin(async move {
+            let tcp = timeout_connect(addr).await?;
+            tcp.set_nodelay(true).ok();
+            Ok(tcp)
+        })
+    })
+}
+
+/// Factory for a DNS-over-TLS connection (RFC 7858). Re-running the TLS
+/// handshake on reconnect verifies the certificate exactly like the initial
+/// connect, so a peer cannot substitute a different identity after a close.
+fn dot_connector(
+    addr: SocketAddr,
+    server_name: ServerName<'static>,
+) -> StreamConnector<DotStream> {
+    let tls = TlsConnector::from(dot_client_config());
+    Arc::new(move || {
+        let tls = tls.clone();
+        let server_name = server_name.clone();
+        Box::pin(async move {
+            let tcp = timeout_connect(addr).await?;
+            tcp.set_nodelay(true).ok();
+            timeout_handshake(&tls, server_name, tcp).await
+        })
+    })
+}
+
 impl DnsStreamTransport<TcpStream> {
     /// Connect to `addr` and establish a plain DNS-over-TCP (RFC 7766)
     /// transport. `nameserver` is the configured string used for logging and
@@ -348,9 +513,11 @@ impl DnsStreamTransport<TcpStream> {
         addr: SocketAddr,
         group_name: &str,
     ) -> Result<Self, MudzError> {
-        let tcp = timeout_connect(addr).await?;
-        tcp.set_nodelay(true).ok();
-        Ok(Self::from_stream(addr, nameserver, group_name, "TCP", tcp))
+        let connector = tcp_connector(addr);
+        let stream = connector().await?;
+        Ok(Self::from_stream(
+            addr, nameserver, group_name, "TCP", connector, stream,
+        ))
     }
 }
 
@@ -380,11 +547,10 @@ impl DnsStreamTransport<DotStream> {
                     format!("Invalid DoT server name '{verify_name}'"),
                 )
             })?;
-        let tcp = timeout_connect(addr).await?;
-        tcp.set_nodelay(true).ok();
-        let tls_stream = timeout_handshake(server_name, tcp).await?;
+        let connector = dot_connector(addr, server_name);
+        let stream = connector().await?;
         Ok(Self::from_stream(
-            addr, nameserver, group_name, "TLS", tls_stream,
+            addr, nameserver, group_name, "TLS", connector, stream,
         ))
     }
 }
@@ -430,12 +596,12 @@ async fn timeout_connect(addr: SocketAddr) -> Result<TcpStream, MudzError> {
 }
 
 /// Bounded TLS handshake with webpki bundled roots and the server name pinned
-/// to the IP address (RFC 7858 clients verify the server cert as usual).
+/// to the endpoint (RFC 7858 clients verify the server cert as usual).
 async fn timeout_handshake(
+    connector: &TlsConnector,
     server_name: ServerName<'static>,
     tcp: TcpStream,
 ) -> Result<DotStream, MudzError> {
-    let connector = TlsConnector::from(dot_client_config());
     match tokio::time::timeout(
         DOT_HANDSHAKE_TIMEOUT,
         connector.connect(server_name, tcp),
@@ -469,6 +635,18 @@ fn dot_client_config() -> Arc<ClientConfig> {
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth(),
     )
+}
+
+#[cfg(test)]
+impl<S> DnsStreamTransport<S> {
+    /// Test helper: whether the background receive loop has exited, without
+    /// blocking on the connection lock.
+    pub(crate) fn recv_task_finished(&self) -> bool {
+        self.connection
+            .try_lock()
+            .map(|connection| connection.recv_task.is_finished())
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
