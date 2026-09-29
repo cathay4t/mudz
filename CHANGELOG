@@ -7,6 +7,13 @@
    default gateway) through `MudzServer::notifier()`, so upstream groups
    which were marked dead are retried by the next query instead of failing
    fast until their retry backoff elapsed.
+ - library: A query routed to a named group which cannot answer (no usable
+   transport, every upstream failed or timed out, or an upstream replied
+   SERVFAIL) is retried through the fallback group instead of answering
+   SERVFAIL. Blocking groups still answer NXDOMAIN, and protocol results
+   such as NXDOMAIN or REFUSED are returned to the client untouched. The
+   matched group and the fallback share one 7s lookup budget, so a client
+   never waits for two full upstream timeouts.
 
 ### Bug Fixes
  - library: SERVFAIL replies are no longer cached. A cached SERVFAIL kept

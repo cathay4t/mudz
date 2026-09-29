@@ -46,7 +46,8 @@ disable_ipv6 = false
 #idle_timeout = 60
 
 # Redirect user's request on these domains to specified nameservers instead of
-# fallback ones
+# fallback ones. If none of a group's nameservers can answer, the request is
+# retried through the fallback nameservers.
 [group.google]
 nameservers = ["8.8.8.8", "https://dns.google/dns-query"]
 domains = [

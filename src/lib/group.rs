@@ -159,6 +159,14 @@ impl DnsGroups {
         request: DnsPacket,
     ) -> Result<DnsPacket, MudzError> {
         if let Some(domain) = request.domain_name() {
+            // One budget for the whole lookup: the matched group and, when
+            // it fails, the fallback group share this deadline. The
+            // fallback reserve left after a group timeout is still enough
+            // for a healthy upstream to answer, while the client never
+            // waits for two full upstream timeouts.
+            let deadline = tokio::time::Instant::now()
+                + DNS_TIMEOUT_SEC
+                + Duration::from_secs(2);
             log::debug!("Searching for DNS group matching domain '{}'", domain);
             let domain_split: Vec<String> =
                 domain.split('.').map(|s| s.to_string()).collect();
@@ -186,31 +194,40 @@ impl DnsGroups {
                         );
                     }
 
-                    if !ensure_transports_with_timeout(group).await {
-                        // All transports failed and cooldown hasn't
-                        // elapsed — reply SERVFAIL so the client will
-                        // retry rather than silently timing out.
-                        return synthetic_reply(
-                            &request,
-                            DnsResponseCode::ServFail,
-                        );
+                    match query_group(group, &request, deadline).await {
+                        Ok(response) => return Ok(response),
+                        Err(e) => {
+                            // The matched group could not answer. Retry
+                            // through the fallback group instead of failing
+                            // the client, so one upstream outage does not
+                            // take the whole domain down with it.
+                            log::warn!(
+                                "DNS group '{}' failed for '{}': {e}; \
+                                 retrying through the fallback group",
+                                group_name,
+                                domain
+                            );
+                        }
                     }
-                    return group.request(request).await;
                 }
             }
             // fallback
-            if !ensure_transports_with_timeout(&self.fallback).await {
-                // The fallback group follows the same retry policy as named
-                // groups: transports are created on demand, and if they are
-                // unavailable (e.g. the network is not up yet) we reply
-                // SERVFAIL and retry after the cooldown.
-                log::debug!(
-                    "Fallback group has no available transports, replying \
-                     SERVFAIL"
-                );
-                return synthetic_reply(&request, DnsResponseCode::ServFail);
+            match query_group(&self.fallback, &request, deadline).await {
+                Ok(response) => Ok(response),
+                Err(e) => {
+                    // The fallback group follows the same retry policy as
+                    // named groups: transports are created on demand, and if
+                    // they are unavailable (e.g. the network is not up yet)
+                    // or every upstream failed we reply SERVFAIL and retry
+                    // after the cooldown.
+                    log::debug!(
+                        "Fallback group failed for '{}': {e}; replying \
+                         SERVFAIL",
+                        domain
+                    );
+                    synthetic_reply(&request, DnsResponseCode::ServFail)
+                }
             }
-            self.fallback.request(request).await
         } else {
             Err(MudzError::new(
                 ErrorKind::InvalidArgument,
@@ -220,24 +237,79 @@ impl DnsGroups {
     }
 }
 
-/// Ensure `group` has transports, bounding the (potentially blocking)
-/// transport-creation work with the same per-upstream timeout used for DNS
-/// requests. A group whose upstreams are unreachable must fail fast with
-/// SERVFAIL instead of stalling the client while sockets or DoH bootstrap
+/// Resolve `request` through one group within `deadline`.
+///
+/// A group is reported as failed (and the caller may retry through the
+/// fallback group) when it has no usable transports, when every upstream
+/// fails or times out, or when an upstream answers SERVFAIL — SERVFAIL
+/// means the upstream could not process the query, so it is a transient
+/// failure rather than an answer. Real protocol results such as NXDOMAIN
+/// and REFUSED are returned to the client as-is and never trigger a
+/// fallback.
+///
+/// Both transport creation and the request itself are bounded by the
+/// remaining budget: a group whose upstreams are unreachable must fail
+/// fast instead of stalling the client while sockets or DoH bootstrap
 /// queries time out.
-async fn ensure_transports_with_timeout(group: &DnsGroup) -> bool {
-    match tokio::time::timeout(DNS_TIMEOUT_SEC, group.ensure_transports()).await
+async fn query_group(
+    group: &DnsGroup,
+    request: &DnsPacket,
+    deadline: tokio::time::Instant,
+) -> Result<DnsPacket, MudzError> {
+    let remaining =
+        deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(MudzError::new(
+            ErrorKind::Timeout,
+            format!("no time left for group '{}'", group.name),
+        ));
+    }
+    let ready = match tokio::time::timeout(remaining, group.ensure_transports())
+        .await
     {
         Ok(ready) => ready,
         Err(_elapsed) => {
             log::warn!(
-                "Timed out creating transports for group '{}', replying \
-                 SERVFAIL",
+                "Timed out creating transports for group '{}'",
                 group.name
             );
             false
         }
+    };
+    if !ready {
+        return Err(MudzError::new(
+            ErrorKind::Timeout,
+            format!("group '{}' has no available transports", group.name),
+        ));
     }
+
+    let remaining =
+        deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(MudzError::new(
+            ErrorKind::Timeout,
+            format!("no time left for group '{}'", group.name),
+        ));
+    }
+    let response =
+        match tokio::time::timeout(remaining, group.request(request.clone()))
+            .await
+        {
+            Ok(result) => result?,
+            Err(_elapsed) => {
+                return Err(MudzError::new(
+                    ErrorKind::Timeout,
+                    format!("group '{}' timed out", group.name),
+                ));
+            }
+        };
+    if response.header.rcode == DnsResponseCode::ServFail {
+        return Err(MudzError::new(
+            ErrorKind::Timeout,
+            format!("group '{}' replied SERVFAIL", group.name),
+        ));
+    }
+    Ok(response)
 }
 
 /// Build a synthetic response for `request` with the given RCODE, echoing

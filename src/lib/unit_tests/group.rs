@@ -733,6 +733,267 @@ async fn test_named_group_resolves_when_fallback_unavailable() {
     server_task.await.unwrap();
 }
 
+/// Spawn a fake UDP upstream that answers every query with `rcode`; when
+/// `answer` is set, a matching A record is appended to the reply.
+async fn spawn_udp_upstream(
+    rcode: DnsResponseCode,
+    answer: Option<Ipv4Addr>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                return;
+            };
+            let Ok(query) = DnsPacket::parse(&buf[..len]) else {
+                continue;
+            };
+            let Some(question) = query.first_question() else {
+                continue;
+            };
+            let mut reply = DnsPacket::new_reply(
+                query.header.id,
+                rcode,
+                question.domain.clone(),
+                question.kind,
+                question.class,
+                query.header.rd,
+            );
+            if let Some(ip) = answer {
+                reply.answers.push(DnsResourceRecord::new(
+                    question.domain.clone(),
+                    DnsType::A,
+                    DnsClass::IN,
+                    60,
+                    ip.octets().to_vec(),
+                ));
+                reply.header.ancount = 1;
+            }
+            let _ = socket.send_to(&reply.to_bytes(), peer).await;
+        }
+    });
+    (addr, task)
+}
+
+/// A matched group whose upstreams are all unreachable must be retried
+/// through the fallback group instead of failing the client with SERVFAIL.
+#[tokio::test]
+async fn test_failed_named_group_retries_through_fallback() {
+    // A free loopback port with nothing listening: the kernel answers with
+    // ICMP port-unreachable, so the group's transport fails immediately.
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let expected = Ipv4Addr::new(192, 0, 2, 99);
+    let (fallback_addr, fallback_task) =
+        spawn_udp_upstream(DnsResponseCode::NoError, Some(expected)).await;
+
+    let mut groups = HashMap::new();
+    groups.insert(
+        "corp".to_string(),
+        MudzGroupConfig {
+            nameservers: vec![dead_addr.to_string()],
+            domains: vec!["corp.example".to_string()],
+            disable_ipv6: false,
+        },
+    );
+    let config = MudzConfig {
+        main: MudzMainConfig::default(),
+        fallback: MudzFallbackConfig {
+            nameservers: vec![fallback_addr.to_string()],
+            disable_ipv6: false,
+        },
+        doh: None,
+        groups,
+    };
+    let groups = DnsGroups::new(config, None);
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        groups.request(
+            DnsPacket::new_query("host.corp.example", DnsType::A)
+                .expect("build query"),
+        ),
+    )
+    .await
+    .expect("fallback retry must not hang")
+    .expect("fallback must answer the request");
+    assert_eq!(
+        resp.header.rcode,
+        DnsResponseCode::NoError,
+        "the fallback group must answer when the matched group fails"
+    );
+    let answer = resp
+        .answers
+        .iter()
+        .find(|r| r.kind == DnsType::A)
+        .expect("fallback answer must be present");
+    assert_eq!(answer.rdata, expected.octets().to_vec());
+    fallback_task.abort();
+}
+
+/// SERVFAIL from a group's upstream is a failure to answer, not a usable
+/// reply: the request must be retried through the fallback group.
+#[tokio::test]
+async fn test_named_group_servfail_retries_through_fallback() {
+    let (group_addr, group_task) =
+        spawn_udp_upstream(DnsResponseCode::ServFail, None).await;
+    let expected = Ipv4Addr::new(192, 0, 2, 100);
+    let (fallback_addr, fallback_task) =
+        spawn_udp_upstream(DnsResponseCode::NoError, Some(expected)).await;
+
+    let mut groups = HashMap::new();
+    groups.insert(
+        "corp".to_string(),
+        MudzGroupConfig {
+            nameservers: vec![group_addr.to_string()],
+            domains: vec!["corp.example".to_string()],
+            disable_ipv6: false,
+        },
+    );
+    let config = MudzConfig {
+        main: MudzMainConfig::default(),
+        fallback: MudzFallbackConfig {
+            nameservers: vec![fallback_addr.to_string()],
+            disable_ipv6: false,
+        },
+        doh: None,
+        groups,
+    };
+    let groups = DnsGroups::new(config, None);
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        groups.request(
+            DnsPacket::new_query("host.corp.example", DnsType::A)
+                .expect("build query"),
+        ),
+    )
+    .await
+    .expect("fallback retry must not hang")
+    .expect("fallback must answer the request");
+    assert_eq!(
+        resp.header.rcode,
+        DnsResponseCode::NoError,
+        "SERVFAIL from the group must be retried through the fallback"
+    );
+    let answer = resp
+        .answers
+        .iter()
+        .find(|r| r.kind == DnsType::A)
+        .expect("fallback answer must be present");
+    assert_eq!(answer.rdata, expected.octets().to_vec());
+    group_task.abort();
+    fallback_task.abort();
+}
+
+/// NXDOMAIN is a legitimate answer of the matched group: it must be
+/// forwarded to the client untouched and must never be re-asked through the
+/// fallback group.
+#[tokio::test]
+async fn test_named_group_nxdomain_is_not_retried_through_fallback() {
+    let (group_addr, group_task) =
+        spawn_udp_upstream(DnsResponseCode::NxDomain, None).await;
+    // The fallback would answer NOERROR: seeing NXDOMAIN proves it was
+    // never consulted.
+    let (fallback_addr, fallback_task) = spawn_udp_upstream(
+        DnsResponseCode::NoError,
+        Some(Ipv4Addr::new(192, 0, 2, 101)),
+    )
+    .await;
+
+    let mut groups = HashMap::new();
+    groups.insert(
+        "corp".to_string(),
+        MudzGroupConfig {
+            nameservers: vec![group_addr.to_string()],
+            domains: vec!["corp.example".to_string()],
+            disable_ipv6: false,
+        },
+    );
+    let config = MudzConfig {
+        main: MudzMainConfig::default(),
+        fallback: MudzFallbackConfig {
+            nameservers: vec![fallback_addr.to_string()],
+            disable_ipv6: false,
+        },
+        doh: None,
+        groups,
+    };
+    let groups = DnsGroups::new(config, None);
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        groups.request(
+            DnsPacket::new_query("host.corp.example", DnsType::A)
+                .expect("build query"),
+        ),
+    )
+    .await
+    .expect("request must not hang")
+    .expect("request must return the group's answer");
+    assert_eq!(
+        resp.header.rcode,
+        DnsResponseCode::NxDomain,
+        "NXDOMAIN is an answer, not a group failure"
+    );
+    assert!(resp.answers.is_empty());
+    group_task.abort();
+    fallback_task.abort();
+}
+
+/// A blocking group (empty nameserver list) deliberately answers NXDOMAIN;
+/// the fallback must not be consulted or blocking would be pointless.
+#[tokio::test]
+async fn test_blocking_group_is_not_retried_through_fallback() {
+    let (fallback_addr, fallback_task) = spawn_udp_upstream(
+        DnsResponseCode::NoError,
+        Some(Ipv4Addr::new(192, 0, 2, 102)),
+    )
+    .await;
+
+    let mut groups = HashMap::new();
+    groups.insert(
+        "blocked".to_string(),
+        MudzGroupConfig {
+            nameservers: Vec::new(),
+            domains: vec!["ads.example".to_string()],
+            disable_ipv6: false,
+        },
+    );
+    let config = MudzConfig {
+        main: MudzMainConfig::default(),
+        fallback: MudzFallbackConfig {
+            nameservers: vec![fallback_addr.to_string()],
+            disable_ipv6: false,
+        },
+        doh: None,
+        groups,
+    };
+    let groups = DnsGroups::new(config, None);
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        groups.request(
+            DnsPacket::new_query("tracker.ads.example", DnsType::A)
+                .expect("build query"),
+        ),
+    )
+    .await
+    .expect("request must not hang")
+    .expect("blocking group must answer");
+    assert_eq!(
+        resp.header.rcode,
+        DnsResponseCode::NxDomain,
+        "a blocking group must stay blocking"
+    );
+    assert!(resp.answers.is_empty());
+    fallback_task.abort();
+}
+
 fn test_doh_upstream(name: &str) -> Arc<DohUpstream> {
     let client = DohClient::new(
         "https://doh.test/dns-query",

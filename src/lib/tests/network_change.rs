@@ -24,7 +24,7 @@ use mudz::{
 };
 
 /// Listen address of the embedded server. Distinct from the ports used by
-/// the other end-to-end tests (53530-53544 and 53560-53561).
+/// the other end-to-end tests (53530-53549 and 53560-53561).
 const BIND: &str = "127.0.0.1:53562";
 /// Upstream port: nothing listens there until the test starts the fake
 /// upstream, mimicking the default gateway going away and coming back.

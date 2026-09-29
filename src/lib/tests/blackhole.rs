@@ -4,7 +4,9 @@
 //! embedded [`mudz::MudzServer`] starts, and a group's upstream server is not
 //! reachable yet (or is blackholed). Clients querying that group must get
 //! SERVFAIL instead of waiting forever, and the server must recover on its
-//! own once the upstream becomes reachable — no restart.
+//! own once the upstream becomes reachable — no restart. When the fallback
+//! group is reachable, a failed matched group is retried through it instead
+//! (`test_dead_group_falls_back_to_live_fallback`).
 //!
 //! `test_blackhole_upstream_at_boot` reproduces the boot scenario with a
 //! kernel blackhole route (`ip route blackhole`, RFC 5737 TEST-NET-1
@@ -54,10 +56,22 @@ const REFUSED_BIND: &str = "127.0.0.1:53534";
 /// with ICMP port-unreachable, latching ECONNREFUSED on the transport
 /// socket, which is fatal for its receive loop.
 const REFUSED_UPSTREAM: &str = "127.0.0.1:53535";
+const FALLBACK_CONF: &str = "/tmp/test_mudz_fallback.conf";
+const FALLBACK_BIND: &str = "127.0.0.1:53545";
+/// Deaf socket standing in for a matched group's unreachable upstream.
+const FALLBACK_GROUP_UPSTREAM: &str = "127.0.0.1:53546";
+/// Live fake upstream answering for the fallback group.
+const FALLBACK_UPSTREAM: &str = "127.0.0.1:53547";
+/// Loopback ports with nothing listening. The dead-upstream tests point the
+/// fallback group at these so it fails fast (ICMP port-unreachable) and the
+/// fail-fast behavior of the silent/blackholed matched group stays visible.
+const BLACKHOLE_FALLBACK: &str = "127.0.0.1:53548";
+const SILENT_FALLBACK: &str = "127.0.0.1:53549";
 
-/// The daemon's per-upstream timeout (`DNS_TIMEOUT_SEC` in group.rs) is 5s,
-/// so the first failure may legitimately take the full timeout plus
-/// overhead; anything beyond this budget means a client-visible hang.
+/// The daemon's overall lookup budget is 7s (`DNS_TIMEOUT_SEC` + 2s in
+/// group.rs), shared between the matched group and the fallback group, so a
+/// first failure may legitimately take that long; anything beyond this
+/// budget means a client-visible hang.
 const FIRST_FAILURE_BUDGET: Duration = Duration::from_secs(8);
 /// Once the daemon has seen the upstream fail repeatedly, it must fail fast:
 /// no client should sit waiting for the upstream timeout again.
@@ -250,6 +264,45 @@ fn first_a(resp: &DnsPacket) -> Option<String> {
         .map(|ip| ip.to_string())
 }
 
+/// Query distinct names until the daemon answers SERVFAIL within
+/// [`FAST_FAIL_BUDGET`]. Once the upstreams are known dead, a query landing
+/// on a retry-cooldown boundary may still probe first (the matched group
+/// and, when that fails, the fallback group), so a slow probe round before
+/// the fast failure is expected. Panics when the daemon never fails fast.
+fn wait_for_fast_servfail(
+    bind: &str,
+    domain_prefix: &str,
+    domain_suffix: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut i = 0;
+    loop {
+        let domain = format!("{domain_prefix}{i}{domain_suffix}");
+        let (resp, elapsed) = udp_query(bind, &domain, FIRST_FAILURE_BUDGET)
+            .unwrap_or_else(|e| {
+                panic!("query {domain} must receive a reply, not hang: {e}")
+            });
+        assert_eq!(
+            resp.header.rcode,
+            DnsResponseCode::ServFail,
+            "dead upstreams must produce SERVFAIL for {domain}"
+        );
+        if elapsed < FAST_FAIL_BUDGET {
+            return;
+        }
+        log::info!(
+            "probe round for {domain} took {elapsed:?}; retrying until the \
+             daemon fails fast"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not fail fast within 60s (last query {domain} took \
+             {elapsed:?})"
+        );
+        i += 1;
+    }
+}
+
 /// A UDP server bound to `bind` that answers every query with NOERROR and a
 /// single A record of [`FAKE_ANSWER`] — the "upstream comes back to life"
 /// side of the recovery phase.
@@ -327,7 +380,7 @@ fn write_blackhole_config() {
     let content = format!(
         "[main]\nudp_bind = \"{BLACKHOLE_BIND}\"\nmax_cache_size = \
          1024\nlog_level = \"debug\"\n\n[fallback]\nnameservers = \
-         [\"{UPSTREAM}\"]\n\n[group.corp]\nnameservers = \
+         [\"{BLACKHOLE_FALLBACK}\"]\n\n[group.corp]\nnameservers = \
          [\"{UPSTREAM}\"]\ndomains = [\"corp.example\"]\n"
     );
     fs::write(BLACKHOLE_CONF, content).expect("write blackhole config");
@@ -337,7 +390,7 @@ fn write_silent_config() {
     let content = format!(
         "[main]\nudp_bind = \"{SILENT_BIND}\"\nmax_cache_size = \
          1024\nlog_level = \"debug\"\n\n[fallback]\nnameservers = \
-         [\"{SILENT_UPSTREAM}\"]\n\n[group.silent]\nnameservers = \
+         [\"{SILENT_FALLBACK}\"]\n\n[group.silent]\nnameservers = \
          [\"{SILENT_UPSTREAM}\"]\ndomains = [\"silent.example\"]\n"
     );
     fs::write(SILENT_CONF, content).expect("write silent config");
@@ -351,6 +404,18 @@ fn write_refused_config() {
          [\"{REFUSED_UPSTREAM}\"]\ndomains = [\"refused.example\"]\n"
     );
     fs::write(REFUSED_CONF, content).expect("write refused config");
+}
+
+/// The matched `corp` group points at the deaf socket while the fallback
+/// group points at the live fake upstream.
+fn write_fallback_config() {
+    let content = format!(
+        "[main]\nudp_bind = \"{FALLBACK_BIND}\"\nmax_cache_size = \
+         1024\nlog_level = \"debug\"\n\n[fallback]\nnameservers = \
+         [\"{FALLBACK_UPSTREAM}\"]\n\n[group.corp]\nnameservers = \
+         [\"{FALLBACK_GROUP_UPSTREAM}\"]\ndomains = [\"corp.example\"]\n"
+    );
+    fs::write(FALLBACK_CONF, content).expect("write fallback config");
 }
 
 /// Boot scenario: the upstream is unreachable the moment the server starts.
@@ -383,28 +448,15 @@ fn test_blackhole_upstream_at_boot() {
     write_blackhole_config();
     let server = start_server(BLACKHOLE_CONF, BLACKHOLE_BIND);
 
-    // The first failure may legitimately consume the upstream timeout; the
-    // client must still get a SERVFAIL reply instead of waiting forever.
-    let (resp, elapsed) =
-        udp_query(BLACKHOLE_BIND, "host1.corp.example", FIRST_FAILURE_BUDGET)
-            .expect("query must receive a reply, not hang");
-    log::info!(
-        "blackholed query 1: rcode {:?} after {elapsed:?}",
-        resp.header.rcode
-    );
-    assert_eq!(
-        resp.header.rcode,
-        DnsResponseCode::ServFail,
-        "blackholed upstream must produce SERVFAIL"
-    );
-
-    // Once the upstream has failed repeatedly, answers must be fast — a
-    // client should not sit through the upstream timeout on every lookup.
-    for i in [2, 3] {
+    // Each of the first two failures may legitimately consume the upstream
+    // timeout: the blackholed matched group is tried first and, once it
+    // fails, the fallback group fails fast (nothing listens on its port).
+    // The client must still get a SERVFAIL reply instead of waiting forever.
+    for i in [1, 2] {
         let domain = format!("host{i}.corp.example");
         let (resp, elapsed) =
-            udp_query(BLACKHOLE_BIND, &domain, FAST_FAIL_BUDGET)
-                .unwrap_or_else(|e| panic!("query {i} must fail fast: {e}"));
+            udp_query(BLACKHOLE_BIND, &domain, FIRST_FAILURE_BUDGET)
+                .expect("query must receive a reply, not hang");
         log::info!(
             "blackholed query {i}: rcode {:?} after {elapsed:?}",
             resp.header.rcode
@@ -416,6 +468,10 @@ fn test_blackhole_upstream_at_boot() {
         );
     }
 
+    // The matched group has now failed repeatedly: probes excepted, clients
+    // must no longer sit through the upstream timeout on every lookup.
+    wait_for_fast_servfail(BLACKHOLE_BIND, "host", ".corp.example");
+
     // Bring the upstream back: drop the blackhole route, put the address on
     // loopback, and start a live DNS server behind it.
     run_ip(&["route", "del", "blackhole", UPSTREAM])
@@ -426,25 +482,30 @@ fn test_blackhole_upstream_at_boot() {
     let _upstream = FakeUpstream::start(&format!("{UPSTREAM}:53"))
         .expect("start fake upstream");
 
-    // Wait out the transport retry cooldown, then the daemon must resolve
-    // through the recovered upstream without any restart.
-    thread::sleep(Duration::from_secs(6));
-    let (resp, elapsed) = udp_query(
-        BLACKHOLE_BIND,
-        "recovered.corp.example",
-        Duration::from_secs(10),
-    )
-    .expect("query must resolve after the upstream recovers");
-    log::info!(
-        "recovered query: rcode {:?} after {elapsed:?}",
-        resp.header.rcode
-    );
-    assert_eq!(
-        resp.header.rcode,
-        DnsResponseCode::NoError,
+    // The daemon must probe the recovered upstream once its retry cooldown
+    // has passed and resolve without a restart. Retry until success so the
+    // test is robust to the probe backoff, which grows with every failed
+    // probe while the upstream is blackholed.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut recovered = false;
+    while Instant::now() < deadline {
+        match udp_query(
+            BLACKHOLE_BIND,
+            "recovered.corp.example",
+            Duration::from_secs(12),
+        ) {
+            Ok((resp, _)) if resp.header.rcode == DnsResponseCode::NoError => {
+                assert_eq!(first_a(&resp).as_deref(), Some("192.0.2.200"));
+                recovered = true;
+                break;
+            }
+            Ok(_) | Err(_) => thread::sleep(Duration::from_millis(500)),
+        }
+    }
+    assert!(
+        recovered,
         "daemon must recover automatically once the upstream is reachable"
     );
-    assert_eq!(first_a(&resp).as_deref(), Some("192.0.2.200"));
 
     drop(server);
 }
@@ -467,65 +528,97 @@ fn test_silent_upstream_fails_fast_after_repeated_timeouts() {
     write_silent_config();
     let server = start_server(SILENT_CONF, SILENT_BIND);
 
-    // The first failure may legitimately consume the upstream timeout, but
-    // the client must still get a SERVFAIL instead of hanging.
-    let (resp, elapsed) =
-        udp_query(SILENT_BIND, "one.silent.example", FIRST_FAILURE_BUDGET)
-            .expect("query must receive a reply, not hang");
-    log::info!(
-        "silent query 1: rcode {:?} after {elapsed:?}",
-        resp.header.rcode
-    );
-    assert_eq!(
-        resp.header.rcode,
-        DnsResponseCode::ServFail,
-        "silent upstream must produce SERVFAIL"
-    );
-
-    // Second failure: still allowed to take the upstream timeout.
-    let (resp, elapsed) =
-        udp_query(SILENT_BIND, "two.silent.example", FIRST_FAILURE_BUDGET)
-            .expect("query must receive a reply, not hang");
-    log::info!(
-        "silent query 2: rcode {:?} after {elapsed:?}",
-        resp.header.rcode
-    );
-    assert_eq!(resp.header.rcode, DnsResponseCode::ServFail);
-
-    // The upstream has now failed repeatedly: the daemon must answer
-    // SERVFAIL immediately instead of stalling clients on the upstream
-    // timeout for every lookup.
-    for i in [3, 4] {
-        let domain = format!("q{i}.silent.example");
-        let (resp, elapsed) = udp_query(SILENT_BIND, &domain, FAST_FAIL_BUDGET)
-            .unwrap_or_else(|e| panic!("query {i} must fail fast: {e}"));
+    // The first two failures may each consume the upstream timeout: the
+    // silent matched group is tried first and, once it fails, the fallback
+    // group fails fast (nothing listens on its port). The client must still
+    // get a SERVFAIL instead of hanging.
+    for i in [1, 2] {
+        let domain = format!("{i}.silent.example");
+        let (resp, elapsed) =
+            udp_query(SILENT_BIND, &domain, FIRST_FAILURE_BUDGET)
+                .expect("query must receive a reply, not hang");
         log::info!(
             "silent query {i}: rcode {:?} after {elapsed:?}",
             resp.header.rcode
         );
-        assert_eq!(resp.header.rcode, DnsResponseCode::ServFail);
+        assert_eq!(
+            resp.header.rcode,
+            DnsResponseCode::ServFail,
+            "silent upstream must produce SERVFAIL"
+        );
     }
 
+    // The matched group has now failed repeatedly: probes excepted, the
+    // daemon must answer SERVFAIL immediately instead of stalling clients
+    // on the upstream timeout for every lookup.
+    wait_for_fast_servfail(SILENT_BIND, "q", ".silent.example");
+
     // The silent upstream comes back to life on the same address. Once the
-    // dead-upstream cooldown has passed, the next query must probe it and
-    // recover — a dead upstream must not stay dead forever.
+    // dead-upstream cooldown has passed, a query must probe it and recover —
+    // a dead upstream must not stay dead forever. Retry until success so the
+    // test is robust to the probe backoff.
     drop(deaf_upstream);
     let _upstream = FakeUpstream::start(SILENT_UPSTREAM)
         .expect("start fake upstream on the silent address");
-    thread::sleep(Duration::from_secs(6));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut recovered = false;
+    while Instant::now() < deadline {
+        match udp_query(
+            SILENT_BIND,
+            "five.silent.example",
+            Duration::from_secs(12),
+        ) {
+            Ok((resp, _)) if resp.header.rcode == DnsResponseCode::NoError => {
+                assert_eq!(first_a(&resp).as_deref(), Some("192.0.2.200"));
+                recovered = true;
+                break;
+            }
+            Ok(_) | Err(_) => thread::sleep(Duration::from_millis(500)),
+        }
+    }
+    assert!(
+        recovered,
+        "daemon must probe a dead upstream after the cooldown and recover"
+    );
+
+    drop(server);
+}
+
+/// A matched group whose upstream never answers must not fail the query:
+/// after the group attempt times out, the fallback group answers it.
+#[test]
+fn test_dead_group_falls_back_to_live_fallback() {
+    init_logger();
+    let _config_guard = ConfigGuard(FALLBACK_CONF);
+
+    // The group's upstream is bound but never answers, so the group
+    // attempt runs into the full upstream timeout.
+    let _deaf_group_upstream =
+        UdpSocket::bind(FALLBACK_GROUP_UPSTREAM).expect("bind deaf upstream");
+    let _fallback =
+        FakeUpstream::start(FALLBACK_UPSTREAM).expect("start fallback");
+
+    write_fallback_config();
+    let server = start_server(FALLBACK_CONF, FALLBACK_BIND);
+
     let (resp, elapsed) =
-        udp_query(SILENT_BIND, "five.silent.example", Duration::from_secs(10))
-            .expect("query must resolve after the silent upstream comes back");
+        udp_query(FALLBACK_BIND, "host.corp.example", FIRST_FAILURE_BUDGET)
+            .expect("the fallback must answer, not hang");
     log::info!(
-        "silent query 5 (recovery): rcode {:?} after {elapsed:?}",
+        "fallback query: rcode {:?} after {elapsed:?}",
         resp.header.rcode
     );
     assert_eq!(
         resp.header.rcode,
         DnsResponseCode::NoError,
-        "daemon must probe a dead upstream after the cooldown and recover"
+        "the fallback group must answer when the matched group is dead"
     );
     assert_eq!(first_a(&resp).as_deref(), Some("192.0.2.200"));
+    assert!(
+        elapsed >= Duration::from_secs(4),
+        "the matched group must be tried first; the fallback answered after \
+         {elapsed:?}"
+    );
 
     drop(server);
 }

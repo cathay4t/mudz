@@ -117,7 +117,9 @@ nameservers = ["223.5.5.5", "119.29.29.29"]
 disable_ipv6 = false
 
 # Redirect user's request on these domains to specified nameservers instead of
-# fallback ones
+# fallback ones. If none of a group's nameservers can answer (unreachable,
+# timing out, or replying SERVFAIL), the request is retried through the
+# fallback nameservers.
 [group.google]
 nameservers = ["8.8.8.8", "https://dns.google/dns-query"]
 domains = [

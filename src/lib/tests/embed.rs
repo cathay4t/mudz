@@ -35,7 +35,7 @@ use mudz::{
 };
 
 /// Listen address of the embedded server. Distinct from the ports used by
-/// the other integration tests (53530-53544).
+/// the other integration tests (53530-53549).
 const BIND: &str = "127.0.0.1:53560";
 /// Loopback address of the fake upstream.
 const UPSTREAM: &str = "127.0.0.1:53561";
