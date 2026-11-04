@@ -11,6 +11,10 @@
   - `tcp://IP[:port]` - DNS over TCP only, no fallback.
   - `udp://IP[:port]` - DNS over UDP only, no fallback.
 
+  An IP endpoint can also pin the outgoing interface after the port:
+  `192.168.0.1:53%eth0` or `[2001:db8::1]:53%eth0`. The upstream socket is
+  bound to that interface, so its queries only leave through it.
+
   A bare IP address tries DoT (RFC 7858), then DNS over TCP (RFC 7766), then
   UDP. An explicit port is used for every attempt; without one, DoT uses 853
   and TCP/UDP use 53. A `tls://hostname` endpoint is resolved once at startup

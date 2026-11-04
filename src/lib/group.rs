@@ -17,6 +17,7 @@ use futures_util::{
 use tokio::{net::UdpSocket, sync::oneshot};
 
 use super::{
+    bind::{bind_udp_device, scoped_addr},
     config::MudzConfig,
     doh::{DohClient, DohOptions, DohResolvCache, is_transport_error},
     endpoint::{NameserverAddress, NameserverEndpoint, NameserverScheme},
@@ -49,22 +50,26 @@ const IPV6_BLOCKED_HINFO_TTL: u32 = 86_400;
 /// changed.
 #[derive(Default)]
 struct DotProbeCache {
-    unsupported: Mutex<HashSet<SocketAddr>>,
+    unsupported: Mutex<HashSet<(SocketAddr, Option<String>)>>,
 }
 
 impl DotProbeCache {
-    fn is_unsupported(&self, addr: &SocketAddr) -> bool {
+    fn is_unsupported(
+        &self,
+        addr: &SocketAddr,
+        interface: Option<&str>,
+    ) -> bool {
         self.unsupported
             .lock()
             .expect("DoT probe cache lock poisoned")
-            .contains(addr)
+            .contains(&(*addr, interface.map(str::to_owned)))
     }
 
-    fn mark_unsupported(&self, addr: SocketAddr) {
+    fn mark_unsupported(&self, addr: SocketAddr, interface: Option<&str>) {
         self.unsupported
             .lock()
             .expect("DoT probe cache lock poisoned")
-            .insert(addr);
+            .insert((addr, interface.map(str::to_owned)));
     }
 
     fn clear(&self) {
@@ -375,8 +380,9 @@ impl DnsUdpTransport {
         nameserver: &str,
         addr: SocketAddr,
         group_name: &str,
+        interface: Option<&str>,
     ) -> Result<Self, MudzError> {
-        let socket = Arc::new(create_udp_socket(addr).await?);
+        let socket = Arc::new(create_udp_socket(addr, interface).await?);
         let pending: Arc<Mutex<PendingMap>> =
             Arc::new(Mutex::new(HashMap::new()));
         let state = Arc::new(UpstreamState::new(nameserver, group_name));
@@ -918,7 +924,14 @@ impl DnsGroup {
                     return None;
                 };
                 let addr = SocketAddr::new(ip, nameserver.port_or(DNS_PORT));
-                match DnsTcpTransport::new_tcp(srv, addr, group_name).await {
+                match DnsTcpTransport::new_tcp(
+                    srv,
+                    addr,
+                    group_name,
+                    nameserver.interface.as_deref(),
+                )
+                .await
+                {
                     Ok(transport) => {
                         log::info!(
                             "Upstream '{}' in group '{}' uses DNS over TCP",
@@ -949,7 +962,14 @@ impl DnsGroup {
                     return None;
                 };
                 let addr = SocketAddr::new(ip, nameserver.port_or(DNS_PORT));
-                match DnsUdpTransport::new(srv, addr, group_name).await {
+                match DnsUdpTransport::new(
+                    srv,
+                    addr,
+                    group_name,
+                    nameserver.interface.as_deref(),
+                )
+                .await
+                {
                     Ok(transport) => {
                         log::debug!(
                             "Upstream '{}' in group '{}' uses plain UDP",
@@ -984,7 +1004,9 @@ impl DnsGroup {
                 };
                 let dot_addr =
                     SocketAddr::new(ip, nameserver.port_or(DOT_PORT));
-                if !dot_probe_cache.is_unsupported(&dot_addr) {
+                if !dot_probe_cache
+                    .is_unsupported(&dot_addr, nameserver.interface.as_deref())
+                {
                     match Self::create_dot_transport(
                         srv,
                         &nameserver,
@@ -1010,14 +1032,23 @@ impl DnsGroup {
                                 srv,
                                 group_name
                             );
-                            dot_probe_cache.mark_unsupported(dot_addr);
+                            dot_probe_cache.mark_unsupported(
+                                dot_addr,
+                                nameserver.interface.as_deref(),
+                            );
                         }
                     }
                 }
 
                 let tcp_addr =
                     SocketAddr::new(ip, nameserver.port_or(DNS_PORT));
-                match DnsTcpTransport::new_tcp(srv, tcp_addr, group_name).await
+                match DnsTcpTransport::new_tcp(
+                    srv,
+                    tcp_addr,
+                    group_name,
+                    nameserver.interface.as_deref(),
+                )
+                .await
                 {
                     Ok(transport) => {
                         log::info!(
@@ -1037,7 +1068,14 @@ impl DnsGroup {
 
                 let udp_addr =
                     SocketAddr::new(ip, nameserver.port_or(DNS_PORT));
-                match DnsUdpTransport::new(srv, udp_addr, group_name).await {
+                match DnsUdpTransport::new(
+                    srv,
+                    udp_addr,
+                    group_name,
+                    nameserver.interface.as_deref(),
+                )
+                .await
+                {
                     Ok(transport) => {
                         Some(CreatedUpstream::Udp(Arc::new(transport)))
                     }
@@ -1080,6 +1118,7 @@ impl DnsGroup {
                 addr,
                 &ip.to_string(),
                 group_name,
+                endpoint.interface.as_deref(),
             )
             .await;
         };
@@ -1108,11 +1147,14 @@ impl DnsGroup {
                 format!("DoT hostname '{hostname}' has no resolved addresses"),
             ));
         }
+        let interface = endpoint.interface.as_deref();
         let attempts = ips.iter().map(|ip| {
             let addr = SocketAddr::new(*ip, port);
             Box::pin(async move {
-                match DnsDotTransport::new_dot(srv, addr, hostname, group_name)
-                    .await
+                match DnsDotTransport::new_dot(
+                    srv, addr, hostname, group_name, interface,
+                )
+                .await
                 {
                     Ok(transport) => Ok(transport),
                     Err(e) => {
@@ -1467,24 +1509,23 @@ impl DnsGroup {
             let transport = Arc::clone(transport);
             let is_probe = matches!(attempt, Attempt::Probing);
             let udp_future = async move {
-                let result = match tokio::time::timeout(DNS_TIMEOUT_SEC, rx)
-                    .await
-                {
-                    Ok(Ok(mut packet)) => {
-                        // The upstream echoed the rewritten wire ID; restore
-                        // the client's original transaction ID.
-                        packet.header.id = client_id;
-                        Ok(packet)
-                    }
-                    Ok(Err(_)) => Err(MudzError::new(
-                        ErrorKind::Timeout,
-                        "UDP response channel closed",
-                    )),
-                    Err(_) => Err(MudzError::new(
-                        ErrorKind::Timeout,
-                        "UDP DNS query timed out",
-                    )),
-                };
+                let result =
+                    match tokio::time::timeout(DNS_TIMEOUT_SEC, rx).await {
+                        Ok(Ok(mut packet)) => {
+                            // The upstream echoed the rewritten wire ID;
+                            // restore the client's original transaction ID.
+                            packet.header.id = client_id;
+                            Ok(packet)
+                        }
+                        Ok(Err(_)) => Err(MudzError::new(
+                            ErrorKind::Timeout,
+                            "UDP response channel closed",
+                        )),
+                        Err(_) => Err(MudzError::new(
+                            ErrorKind::Timeout,
+                            "UDP DNS query timed out",
+                        )),
+                    };
                 (Some(Upstream::Udp(transport)), result, is_probe)
             };
             futures.push(Box::pin(udp_future));
@@ -1694,7 +1735,11 @@ fn make_ipv6_blocked_response(request: &DnsPacket) -> DnsPacket {
     }
 }
 
-async fn create_udp_socket(addr: SocketAddr) -> Result<UdpSocket, MudzError> {
+async fn create_udp_socket(
+    addr: SocketAddr,
+    interface: Option<&str>,
+) -> Result<UdpSocket, MudzError> {
+    let addr = scoped_addr(addr, interface)?;
     let bind_addr = if addr.is_ipv6() {
         "[::]:0"
     } else {
@@ -1706,6 +1751,7 @@ async fn create_udp_socket(addr: SocketAddr) -> Result<UdpSocket, MudzError> {
             format!("Failed to bind UDP socket: {e}"),
         )
     })?;
+    bind_udp_device(&socket, interface)?;
     socket.connect(addr).await.map_err(|e| {
         MudzError::new(
             ErrorKind::Bug,

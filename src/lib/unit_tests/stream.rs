@@ -125,10 +125,11 @@ async fn test_tcp_upstream_end_to_end() {
         }
     });
 
-    let name = format!("tcp://{server_addr}");
-    let transport = DnsTcpTransport::new_tcp(&name, server_addr, "test")
-        .await
-        .expect("plain TCP connect must succeed");
+    let name = format!("tcp://{server_addr}%lo");
+    let transport =
+        DnsTcpTransport::new_tcp(&name, server_addr, "test", Some("lo"))
+            .await
+            .expect("plain TCP connect through interface 'lo' must succeed");
     assert!(!transport.is_broken());
 
     let query = DnsPacket::new_query("example.com", DnsType::A).expect("query");
@@ -250,7 +251,7 @@ async fn test_tcp_reconnects_after_idle_peer_close() {
     });
 
     let name = format!("tcp://{server_addr}");
-    let transport = DnsTcpTransport::new_tcp(&name, server_addr, "test")
+    let transport = DnsTcpTransport::new_tcp(&name, server_addr, "test", None)
         .await
         .expect("plain TCP connect must succeed");
 
@@ -284,6 +285,27 @@ async fn test_tcp_reconnects_after_idle_peer_close() {
     server.abort();
 }
 
+/// Interface binding must work on an IPv6 loopback upstream too.
+#[tokio::test]
+async fn test_tcp_upstream_ipv6_interface() {
+    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.expect("accept");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let name = format!("tcp://{server_addr}%lo");
+    let transport =
+        DnsTcpTransport::new_tcp(&name, server_addr, "test", Some("lo"))
+            .await
+            .expect("IPv6 TCP connect through interface 'lo' must succeed");
+    assert!(!transport.is_broken());
+
+    drop(transport);
+    server.abort();
+}
+
 /// A close while a query is in flight loses that response: the transport
 /// must be marked broken so the group recreates it, and the waiter must
 /// fail immediately instead of waiting for the full query timeout.
@@ -302,7 +324,7 @@ async fn test_tcp_close_with_in_flight_query_marks_broken() {
     });
 
     let name = format!("tcp://{server_addr}");
-    let transport = DnsTcpTransport::new_tcp(&name, server_addr, "test")
+    let transport = DnsTcpTransport::new_tcp(&name, server_addr, "test", None)
         .await
         .expect("plain TCP connect must succeed");
     let query = DnsPacket::new_query("example.com", DnsType::A).expect("query");
@@ -351,7 +373,7 @@ async fn test_tcp_failed_reconnect_marks_broken() {
     });
 
     let name = format!("tcp://{server_addr}");
-    let transport = DnsTcpTransport::new_tcp(&name, server_addr, "test")
+    let transport = DnsTcpTransport::new_tcp(&name, server_addr, "test", None)
         .await
         .expect("plain TCP connect must succeed");
     let first = send_query_and_receive(&transport, "first.example").await;
@@ -405,6 +427,7 @@ async fn test_dot_upstream_end_to_end() {
         dot_addr,
         "223.5.5.5",
         "test",
+        None,
     )
     .await
     .expect("DoT probe to 223.5.5.5 must succeed (TLS handshake)");

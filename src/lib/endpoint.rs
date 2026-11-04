@@ -13,6 +13,10 @@
 //! * `tcp://` - DNS over TCP only, no fallback. IP literals only.
 //! * `udp://` - DNS over UDP only, no fallback. IP literals only.
 //!
+//! An IP endpoint can pin the outgoing interface after the port:
+//! `192.0.2.1:53%eth0` or `[2001:db8::1]:53%eth0`. The transport socket is
+//! then bound to that interface, so the query can only leave through it.
+//!
 //! A bare IP address has no forced transport and tries DoT, then DNS over
 //! TCP, then UDP. Every transport that connects to a nameserver must agree on
 //! the address mapping: when the configuration pins a port, all attempts use
@@ -68,6 +72,8 @@ pub(crate) struct NameserverEndpoint {
     pub(crate) address: NameserverAddress,
     /// Port pinned in the configuration; `None` means the protocol default.
     pub(crate) port: Option<u16>,
+    /// Outgoing network interface pinned by the `%interface` suffix.
+    pub(crate) interface: Option<String>,
 }
 
 impl NameserverEndpoint {
@@ -89,12 +95,37 @@ impl NameserverEndpoint {
             (NameserverScheme::Auto, srv)
         };
 
+        // `ip:port%interface` / `[ipv6]:port%interface`. The interface is
+        // resolved when the transport socket is created, not here, so an
+        // interface that appears later (for example after DHCP) still works.
+        if let Some((addr, interface)) = rest.split_once('%') {
+            validate_interface(nameserver, interface)?;
+            let addr = SocketAddr::from_str(addr).map_err(|_| {
+                MudzError::new(
+                    ErrorKind::InvalidConfig,
+                    format!(
+                        "Invalid nameserver address '{nameserver}': an \
+                         interface can only be specified after an IP literal \
+                         with an explicit port, such as '192.0.2.1:53%eth0' \
+                         or '[2001:db8::1]:53%eth0'"
+                    ),
+                )
+            })?;
+            return Ok(Self {
+                scheme,
+                address: NameserverAddress::Ip(addr.ip()),
+                port: Some(addr.port()),
+                interface: Some(interface.to_string()),
+            });
+        }
+
         // `ip:port` / `[ipv6]:port`.
         if let Ok(addr) = SocketAddr::from_str(rest) {
             return Ok(Self {
                 scheme,
                 address: NameserverAddress::Ip(addr.ip()),
                 port: Some(addr.port()),
+                interface: None,
             });
         }
 
@@ -109,6 +140,7 @@ impl NameserverEndpoint {
                 scheme,
                 address: NameserverAddress::Ip(ip),
                 port: None,
+                interface: None,
             });
         }
 
@@ -121,7 +153,8 @@ impl NameserverEndpoint {
             format!(
                 "Invalid nameserver address '{nameserver}': expected an IP \
                  literal with an optional 'tls://', 'tcp://' or 'udp://' \
-                 prefix, a 'tls://hostname' endpoint, or an https:// URL"
+                 prefix, an optional ':port%interface' suffix, a \
+                 'tls://hostname' endpoint, or an https:// URL"
             ),
         ))
     }
@@ -159,6 +192,7 @@ impl NameserverEndpoint {
             scheme: NameserverScheme::Tls,
             address: NameserverAddress::Hostname(host),
             port,
+            interface: None,
         })
     }
 
@@ -167,6 +201,25 @@ impl NameserverEndpoint {
     pub(crate) fn port_or(&self, default_port: u16) -> u16 {
         self.port.unwrap_or(default_port)
     }
+}
+
+/// Reject an interface name that cannot be passed to `SO_BINDTODEVICE`.
+fn validate_interface(
+    nameserver: &str,
+    interface: &str,
+) -> Result<(), MudzError> {
+    if interface.is_empty()
+        || interface.chars().any(|c| matches!(c, '%' | ':' | '/'))
+        || interface.chars().any(char::is_whitespace)
+    {
+        return Err(MudzError::new(
+            ErrorKind::InvalidConfig,
+            format!(
+                "Invalid interface '{interface}' in nameserver '{nameserver}'"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

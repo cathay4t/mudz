@@ -36,6 +36,76 @@ fn test_explicit_port_is_honored() {
         assert_eq!(parsed.scheme, NameserverScheme::Auto);
         assert_eq!(parsed.port_or(853), 8530);
         assert_eq!(parsed.port_or(53), 8530);
+        assert_eq!(parsed.interface, None);
+    }
+}
+
+/// An interface pinned after the port binds the upstream transport to it.
+#[test]
+fn test_interface_after_port() {
+    let cases = [
+        ("192.0.2.1:53%eth0", "192.0.2.1", 53, NameserverScheme::Auto),
+        (
+            "udp://192.0.2.1:5353%eth0",
+            "192.0.2.1",
+            5353,
+            NameserverScheme::Udp,
+        ),
+        (
+            "tcp://192.0.2.1:5353%eth0",
+            "192.0.2.1",
+            5353,
+            NameserverScheme::Tcp,
+        ),
+        (
+            "tls://192.0.2.1:853%eth0",
+            "192.0.2.1",
+            853,
+            NameserverScheme::Tls,
+        ),
+        (
+            "[2001:db8::1]:53%eth0",
+            "2001:db8::1",
+            53,
+            NameserverScheme::Auto,
+        ),
+        (
+            "tls://[2001:db8::1]:853%eth0",
+            "2001:db8::1",
+            853,
+            NameserverScheme::Tls,
+        ),
+    ];
+    for (text, ip, port, scheme) in cases {
+        let parsed = NameserverEndpoint::parse(text).expect(text);
+        assert_eq!(parsed.scheme, scheme, "for '{text}'");
+        assert_eq!(
+            parsed.address,
+            NameserverAddress::Ip(ip.parse().unwrap()),
+            "for '{text}'"
+        );
+        assert_eq!(parsed.port, Some(port), "for '{text}'");
+        assert_eq!(parsed.interface, Some("eth0".to_string()), "for '{text}'");
+    }
+}
+
+/// The interface suffix is only accepted on an IP endpoint with an explicit
+/// port; the requested `ip%interface:port` ordering is not supported.
+#[test]
+fn test_invalid_interface_forms_are_rejected() {
+    for text in [
+        "192.0.2.1%eth0:53",
+        "192.0.2.1%eth0",
+        "[2001:db8::1%eth0]:53",
+        "192.0.2.1:53%",
+        "192.0.2.1:53%eth0:53",
+        "192.0.2.1:53%eth/0",
+        "192.0.2.1:53%eth0:1",
+        "tls://dns.example.com:853%eth0",
+        "tcp://dns.example.com:53%eth0",
+    ] {
+        let err = NameserverEndpoint::parse(text).expect_err(text);
+        assert_eq!(err.kind, ErrorKind::InvalidConfig, "for '{text}'");
     }
 }
 

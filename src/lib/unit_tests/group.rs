@@ -134,7 +134,7 @@ async fn handle_tcp_dns_connection(
 #[tokio::test]
 async fn test_transport_broken_on_icmp_refused() {
     let addr: SocketAddr = "127.0.0.1:53537".parse().unwrap();
-    let transport = DnsUdpTransport::new("127.0.0.1:53537", addr, "test")
+    let transport = DnsUdpTransport::new("127.0.0.1:53537", addr, "test", None)
         .await
         .expect("create transport to dead port");
     let query = DnsPacket::new_query("example.com", DnsType::A).expect("query");
@@ -176,7 +176,7 @@ async fn test_transport_is_broken_when_recv_loop_panics() {
     // finished task handle is a reliable liveness signal even when the
     // panic path never ran `mark_broken`.
     let addr: SocketAddr = "127.0.0.1:53538".parse().unwrap();
-    let transport = DnsUdpTransport::new("127.0.0.1:53538", addr, "test")
+    let transport = DnsUdpTransport::new("127.0.0.1:53538", addr, "test", None)
         .await
         .expect("create transport");
     assert!(
@@ -300,6 +300,84 @@ async fn test_forced_udp_scheme_creates_only_udp() {
     );
     assert!(group.ensure_transports().await);
     assert_eq!(group.transport_counts().await, (1, 0, 0, 0));
+}
+
+/// An interface suffix must be applied to the UDP transport, and the group
+/// must still resolve through it.
+#[tokio::test]
+async fn test_udp_transport_binds_to_interface() {
+    let (addr, server) =
+        spawn_udp_upstream(DnsResponseCode::NoError, None).await;
+    let group = DnsGroup::new(
+        "test".to_string(),
+        vec![format!("udp://{addr}%lo")],
+        false,
+        false,
+        None,
+        DohOptions::default(),
+    );
+    assert!(group.ensure_transports().await);
+    assert_eq!(group.transport_counts().await, (1, 0, 0, 0));
+
+    let resp = group
+        .request(
+            DnsPacket::new_query("example.com", DnsType::A)
+                .expect("build query"),
+        )
+        .await
+        .expect("UDP request through the bound interface");
+    assert_eq!(resp.header.rcode, DnsResponseCode::NoError);
+    server.abort();
+}
+
+/// The same binding must work for an IPv6 upstream.
+#[tokio::test]
+async fn test_ipv6_udp_transport_binds_to_interface() {
+    let (addr, server) =
+        spawn_udp_upstream_on("[::1]:0", DnsResponseCode::NoError, None).await;
+    let group = DnsGroup::new(
+        "test".to_string(),
+        vec![format!("udp://{addr}%lo")],
+        false,
+        false,
+        None,
+        DohOptions::default(),
+    );
+    assert!(group.ensure_transports().await);
+    assert_eq!(group.transport_counts().await, (1, 0, 0, 0));
+
+    let resp = group
+        .request(
+            DnsPacket::new_query("example.com", DnsType::A)
+                .expect("build query"),
+        )
+        .await
+        .expect("IPv6 UDP request through the bound interface");
+    assert_eq!(resp.header.rcode, DnsResponseCode::NoError);
+    server.abort();
+}
+
+/// A missing interface must prevent transport creation instead of silently
+/// falling back to the default route.
+#[tokio::test]
+async fn test_missing_interface_fails_transport_creation() {
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let group = DnsGroup::new(
+        "test".to_string(),
+        vec![format!("udp://{addr}%this-interface-does-not-exist")],
+        false,
+        false,
+        None,
+        DohOptions::default(),
+    );
+    assert!(
+        !group.ensure_transports().await,
+        "a missing interface must leave the group without transports"
+    );
+    assert_eq!(group.transport_counts().await, (0, 0, 0, 0));
 }
 
 /// `tcp://` forces plain DNS over TCP and resolves through the shared
@@ -739,7 +817,15 @@ async fn spawn_udp_upstream(
     rcode: DnsResponseCode,
     answer: Option<Ipv4Addr>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    spawn_udp_upstream_on("127.0.0.1:0", rcode, answer).await
+}
+
+async fn spawn_udp_upstream_on(
+    bind: &str,
+    rcode: DnsResponseCode,
+    answer: Option<Ipv4Addr>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let socket = tokio::net::UdpSocket::bind(bind).await.unwrap();
     let addr = socket.local_addr().unwrap();
     let task = tokio::spawn(async move {
         let mut buf = [0u8; 512];
@@ -1224,7 +1310,7 @@ async fn test_concurrent_same_id_queries_not_cross_delivered() {
     });
 
     let name = upstream_addr.to_string();
-    let transport = DnsUdpTransport::new(&name, upstream_addr, "test")
+    let transport = DnsUdpTransport::new(&name, upstream_addr, "test", None)
         .await
         .unwrap();
 

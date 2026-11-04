@@ -36,12 +36,15 @@ use tokio::{
         AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf,
         WriteHalf, split,
     },
-    net::TcpStream,
+    net::{TcpSocket, TcpStream},
     sync::{Mutex as AsyncMutex, oneshot},
 };
 use tokio_rustls::TlsConnector;
 
-use super::retry::UpstreamState;
+use super::{
+    bind::{bind_tcp_device, scoped_addr},
+    retry::UpstreamState,
+};
 use crate::{DnsClass, DnsPacket, DnsType, ErrorKind, MudzError};
 
 /// The concrete TLS stream that carries one RFC 7858 connection.
@@ -475,10 +478,14 @@ where
 
 /// Factory for a plain DNS-over-TCP connection (RFC 7766). Used for the
 /// initial connect and for every reconnect after the peer closed the stream.
-fn tcp_connector(addr: SocketAddr) -> StreamConnector<TcpStream> {
+fn tcp_connector(
+    addr: SocketAddr,
+    interface: Option<String>,
+) -> StreamConnector<TcpStream> {
     Arc::new(move || {
+        let interface = interface.clone();
         Box::pin(async move {
-            let tcp = timeout_connect(addr).await?;
+            let tcp = timeout_connect(addr, interface.as_deref()).await?;
             tcp.set_nodelay(true).ok();
             Ok(tcp)
         })
@@ -491,13 +498,15 @@ fn tcp_connector(addr: SocketAddr) -> StreamConnector<TcpStream> {
 fn dot_connector(
     addr: SocketAddr,
     server_name: ServerName<'static>,
+    interface: Option<String>,
 ) -> StreamConnector<DotStream> {
     let tls = TlsConnector::from(dot_client_config());
     Arc::new(move || {
         let tls = tls.clone();
         let server_name = server_name.clone();
+        let interface = interface.clone();
         Box::pin(async move {
-            let tcp = timeout_connect(addr).await?;
+            let tcp = timeout_connect(addr, interface.as_deref()).await?;
             tcp.set_nodelay(true).ok();
             timeout_handshake(&tls, server_name, tcp).await
         })
@@ -512,8 +521,9 @@ impl DnsStreamTransport<TcpStream> {
         nameserver: &str,
         addr: SocketAddr,
         group_name: &str,
+        interface: Option<&str>,
     ) -> Result<Self, MudzError> {
-        let connector = tcp_connector(addr);
+        let connector = tcp_connector(addr, interface.map(str::to_owned));
         let stream = connector().await?;
         Ok(Self::from_stream(
             addr, nameserver, group_name, "TCP", connector, stream,
@@ -536,6 +546,7 @@ impl DnsStreamTransport<DotStream> {
         addr: SocketAddr,
         verify_name: &str,
         group_name: &str,
+        interface: Option<&str>,
     ) -> Result<Self, MudzError> {
         // `ServerName` accepts both a DNS name and an IP literal and carries
         // no borrowed data, so it is `'static`-compatible as
@@ -547,7 +558,8 @@ impl DnsStreamTransport<DotStream> {
                     format!("Invalid DoT server name '{verify_name}'"),
                 )
             })?;
-        let connector = dot_connector(addr, server_name);
+        let connector =
+            dot_connector(addr, server_name, interface.map(str::to_owned));
         let stream = connector().await?;
         Ok(Self::from_stream(
             addr, nameserver, group_name, "TLS", connector, stream,
@@ -579,8 +591,25 @@ where
 }
 
 /// Bounded TCP connect shared by the plain-TCP and DoT transports.
-async fn timeout_connect(addr: SocketAddr) -> Result<TcpStream, MudzError> {
-    match tokio::time::timeout(STREAM_CONNECT_TIMEOUT, TcpStream::connect(addr))
+async fn timeout_connect(
+    addr: SocketAddr,
+    interface: Option<&str>,
+) -> Result<TcpStream, MudzError> {
+    let addr = scoped_addr(addr, interface)?;
+    let socket = if addr.is_ipv6() {
+        TcpSocket::new_v6()
+    } else {
+        TcpSocket::new_v4()
+    }
+    .map_err(|e| {
+        MudzError::new(
+            ErrorKind::Bug,
+            format!("Failed to create TCP socket: {e}"),
+        )
+    })?;
+    bind_tcp_device(&socket, interface)?;
+
+    match tokio::time::timeout(STREAM_CONNECT_TIMEOUT, socket.connect(addr))
         .await
     {
         Ok(Ok(stream)) => Ok(stream),

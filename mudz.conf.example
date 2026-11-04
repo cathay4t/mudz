@@ -23,6 +23,8 @@ log_level = "info"
 #   - "tls://IP[:port]" or "tls://hostname[:port]" to force DNS over TLS
 #     (a hostname is verified via SNI and needs the [doh] bootstrap below)
 #   - "tcp://IP[:port]" or "udp://IP[:port]" to force plain TCP/UDP
+# To force an upstream through a specific interface, append it after the
+# port: "192.168.0.1:53%eth0" or "[2001:db8::1]:53%eth0".
 # An explicit port is used for every attempt; without one, DoT uses 853 and
 # DNS over TCP/UDP use 53.
 nameservers = ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]

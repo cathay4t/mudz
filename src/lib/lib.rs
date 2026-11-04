@@ -30,6 +30,7 @@
 //! handled by stopping the running server and creating a new one. Live
 //! reconfiguration is not supported.
 
+mod bind;
 mod cache;
 mod client;
 mod config;
