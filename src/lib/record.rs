@@ -466,7 +466,7 @@ pub struct DnsDomainName {
 
 impl PartialEq for DnsDomainName {
     /// DNS names are case-insensitive (RFC 4343): two names that differ only
-    /// in label casing compare equal, consistent with [`Self::to_string`] /
+    /// in label casing compare equal, consistent with `to_string()` /
     /// [`std::fmt::Display`], which lowercases. A name parsed from the wire
     /// preserves its original casing, while `FromStr` lowercases, so without
     /// this the same domain could compare unequal.

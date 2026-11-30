@@ -43,7 +43,8 @@ fn test_explicit_port_is_honored() {
 /// An interface pinned after the port binds the upstream transport to it.
 #[test]
 fn test_interface_after_port() {
-    let cases = [
+    #[allow(unused_mut)]
+    let mut cases = vec![
         ("192.0.2.1:53%eth0", "192.0.2.1", 53, NameserverScheme::Auto),
         (
             "udp://192.0.2.1:5353%eth0",
@@ -58,16 +59,19 @@ fn test_interface_after_port() {
             NameserverScheme::Tcp,
         ),
         (
-            "tls://192.0.2.1:853%eth0",
-            "192.0.2.1",
-            853,
-            NameserverScheme::Tls,
-        ),
-        (
             "[2001:db8::1]:53%eth0",
             "2001:db8::1",
             53,
             NameserverScheme::Auto,
+        ),
+    ];
+    #[cfg(feature = "dns-over-tls")]
+    cases.extend([
+        (
+            "tls://192.0.2.1:853%eth0",
+            "192.0.2.1",
+            853,
+            NameserverScheme::Tls,
         ),
         (
             "tls://[2001:db8::1]:853%eth0",
@@ -75,7 +79,7 @@ fn test_interface_after_port() {
             853,
             NameserverScheme::Tls,
         ),
-    ];
+    ]);
     for (text, ip, port, scheme) in cases {
         let parsed = NameserverEndpoint::parse(text).expect(text);
         assert_eq!(parsed.scheme, scheme, "for '{text}'");
@@ -111,21 +115,26 @@ fn test_invalid_interface_forms_are_rejected() {
 
 #[test]
 fn test_transport_schemes_for_ip_literals() {
-    let cases = [
-        ("tls://192.0.2.1", NameserverScheme::Tls),
+    #[allow(unused_mut)]
+    let mut cases = vec![
         ("tcp://192.0.2.1", NameserverScheme::Tcp),
         ("udp://192.0.2.1", NameserverScheme::Udp),
-        ("tls://192.0.2.1:8530", NameserverScheme::Tls),
         ("tcp://192.0.2.1:5353", NameserverScheme::Tcp),
         ("udp://192.0.2.1:5353", NameserverScheme::Udp),
-        ("tls://[2001:db8::1]", NameserverScheme::Tls),
         ("tcp://[2001:db8::1]:5353", NameserverScheme::Tcp),
     ];
+    #[cfg(feature = "dns-over-tls")]
+    cases.extend([
+        ("tls://192.0.2.1", NameserverScheme::Tls),
+        ("tls://192.0.2.1:8530", NameserverScheme::Tls),
+        ("tls://[2001:db8::1]", NameserverScheme::Tls),
+    ]);
     for (text, scheme) in cases {
         let parsed = NameserverEndpoint::parse(text).expect("scheme address");
         assert_eq!(parsed.scheme, scheme, "for '{text}'");
         assert!(parsed.address.ip().is_some(), "for '{text}'");
     }
+    #[cfg(feature = "dns-over-tls")]
     assert_eq!(
         NameserverEndpoint::parse("tls://192.0.2.1:8530")
             .expect("tls with port")
@@ -136,6 +145,7 @@ fn test_transport_schemes_for_ip_literals() {
 
 /// `tls://hostname[:port]` keeps the hostname for SNI and certificate
 /// verification; the address is resolved during bootstrap.
+#[cfg(feature = "dns-over-tls")]
 #[test]
 fn test_tls_hostname() {
     let parsed =
@@ -154,6 +164,18 @@ fn test_tls_hostname() {
         NameserverAddress::Hostname("dns.example.com".to_string())
     );
     assert_eq!(parsed.port_or(853), 8530);
+}
+
+#[cfg(not(feature = "dns-over-tls"))]
+#[test]
+fn test_tls_nameserver_requires_feature() {
+    let err = NameserverEndpoint::parse("tls://1.1.1.1")
+        .expect_err("DoT must be unavailable without its feature");
+    assert_eq!(err.kind, ErrorKind::InvalidConfig);
+    assert!(
+        err.to_string().contains("dns-over-tls"),
+        "error must name the feature: {err}"
+    );
 }
 
 #[test]

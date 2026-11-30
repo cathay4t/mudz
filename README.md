@@ -16,20 +16,35 @@
   bound to that interface, so its queries only leave through it.
 
   A bare IP address tries DoT (RFC 7858), then DNS over TCP (RFC 7766), then
-  UDP. An explicit port is used for every attempt; without one, DoT uses 853
-  and TCP/UDP use 53. A `tls://hostname` endpoint is resolved once at startup
-  through the plain-IP nameservers in the `[doh]` section, which is
-  mandatory when a hostname is used. The fallback of a bare IP address is
+  UDP when `dns-over-tls` is enabled. Without that feature it tries TCP and
+  then UDP. An explicit port is used for every attempt; without one, DoT
+  uses 853 and TCP/UDP use 53. A `tls://hostname` endpoint is resolved once
+  at startup through the plain-IP nameservers in the `[doh]` section, which
+  is mandatory when a hostname is used. The fallback of a bare IP address is
   unencrypted, so an on-path attacker can block DoT and force the plaintext
   transports; use `tls://hostname` or `tls://IP` to require DNS over TLS.
   The DoT probe result of a bare IP is remembered for the server lifetime
   and cleared when the embedder reports a network change or a resume, so
-  reconnecting an upstream (for example after it closed an idle TCP
-  connection) does not probe DoT again.
+  reconnecting an upstream does not probe DoT again.
 - Domain based DNS name server selecting.
 - Embeddable: the whole cache server is a library crate.
 - Pure rust code with memory safe guarantee.
 - High performance.
+
+DoH and DoT are independent Cargo features. Both are enabled by default.
+Build without them to leave the HTTP and TLS dependency stacks out:
+
+```bash
+cargo build --release --no-default-features
+cargo build --release --no-default-features --features dns-over-https
+cargo build --release --no-default-features --features dns-over-tls
+cargo build --release --no-default-features \
+    --features dns-over-https,dns-over-tls
+```
+
+With a feature disabled, an explicitly configured `https://` or `tls://`
+nameserver is rejected during configuration validation with an error naming
+the required feature.
 
 ## Usage
 
@@ -54,7 +69,7 @@ use mudz::{MudzConfig, MudzServer};
 
 # async fn run() -> Result<(), mudz::MudzError> {
 let config = MudzConfig::from_file("/etc/mudz/mudz.conf")?;
-let server = MudzServer::new(config).await?; // validates, binds, bootstraps DoH
+let server = MudzServer::new(config).await?; // validates, binds, bootstraps
 server.run().await // blocks until SIGINT/SIGTERM
 # }
 ```
@@ -114,8 +129,8 @@ log_level = "info"
 nameservers = ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
 disable_ipv6 = true
 
-# To resolve DoH server hostnames via plain UDP, use the [doh] section.
-# Mandatory if any nameserver is a DoH URL.
+# To resolve DoH/DoT hostnames via plain UDP, use the [doh] section.
+# Mandatory if any nameserver is a DoH URL or tls://hostname.
 [doh]
 nameservers = ["223.5.5.5", "119.29.29.29"]
 disable_ipv6 = false

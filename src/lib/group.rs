@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "dns-over-tls")]
+use std::collections::HashSet;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -9,20 +11,25 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{
-    StreamExt,
-    future::{join_all, select_ok},
-    stream::FuturesUnordered,
-};
+#[cfg(feature = "dns-over-tls")]
+use futures_util::future::select_ok;
+use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 use tokio::{net::UdpSocket, sync::oneshot};
 
+#[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+use super::bootstrap::BootstrapResolvCache;
+#[cfg(feature = "dns-over-https")]
+use super::doh::{DohClient, DohOptions, is_transport_error};
+#[cfg(feature = "dns-over-tls")]
+use super::endpoint::NameserverAddress;
+#[cfg(feature = "dns-over-tls")]
+use super::stream::{DOT_PORT, DnsDotTransport};
 use super::{
     bind::{bind_udp_device, scoped_addr},
     config::MudzConfig,
-    doh::{DohClient, DohOptions, DohResolvCache, is_transport_error},
-    endpoint::{NameserverAddress, NameserverEndpoint, NameserverScheme},
+    endpoint::{NameserverEndpoint, NameserverScheme},
     retry::{Attempt, CooldownGate, DNS_RETRY_COOLDOWN, UpstreamState},
-    stream::{DOT_PORT, DnsDotTransport, DnsTcpTransport},
+    stream::DnsTcpTransport,
 };
 use crate::{
     DnsClass, DnsHeader, DnsPacket, DnsResourceRecord, DnsResponseCode,
@@ -48,11 +55,13 @@ const IPV6_BLOCKED_HINFO_TTL: u32 = 86_400;
 /// before falling back to plaintext. The cache is cleared on a reported
 /// network change or resume, when the path to the DoT port may have
 /// changed.
+#[cfg(feature = "dns-over-tls")]
 #[derive(Default)]
 struct DotProbeCache {
     unsupported: Mutex<HashSet<(SocketAddr, Option<String>)>>,
 }
 
+#[cfg(feature = "dns-over-tls")]
 impl DotProbeCache {
     fn is_unsupported(
         &self,
@@ -89,8 +98,10 @@ pub(crate) struct DnsGroups {
 impl DnsGroups {
     pub(crate) fn new(
         mut config: MudzConfig,
-        doh_cache: Option<Arc<DohResolvCache>>,
+        #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+        bootstrap_cache: Option<Arc<BootstrapResolvCache>>,
     ) -> Self {
+        #[cfg(feature = "dns-over-https")]
         let doh_options = config
             .doh
             .as_ref()
@@ -99,14 +110,18 @@ impl DnsGroups {
         // One cache per server: DoT capability belongs to the endpoint, not
         // to a group, so the same nameserver listed in two groups is only
         // probed once.
+        #[cfg(feature = "dns-over-tls")]
         let dot_probe_cache = Arc::new(DotProbeCache::default());
-        let fallback = DnsGroup::with_dot_probe_cache(
+        let fallback = DnsGroup::new_internal(
             "fallback".to_string(),
             config.fallback.nameservers,
             config.fallback.disable_ipv6,
             false, // fallback is never intentionally blocking
-            doh_cache.clone(),
+            #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+            bootstrap_cache.clone(),
+            #[cfg(feature = "dns-over-https")]
             doh_options,
+            #[cfg(feature = "dns-over-tls")]
             Arc::clone(&dot_probe_cache),
         );
 
@@ -114,13 +129,19 @@ impl DnsGroups {
         let mut search_index = HashMap::new();
         for (group_name, group_config) in config.groups.drain() {
             let blocking = group_config.nameservers.is_empty();
-            let dns_group = DnsGroup::with_dot_probe_cache(
+            let dns_group = DnsGroup::new_internal(
                 group_name.to_string(),
                 group_config.nameservers,
                 group_config.disable_ipv6,
                 blocking,
-                doh_cache.clone(),
+                #[cfg(any(
+                    feature = "dns-over-https",
+                    feature = "dns-over-tls"
+                ))]
+                bootstrap_cache.clone(),
+                #[cfg(feature = "dns-over-https")]
                 doh_options,
+                #[cfg(feature = "dns-over-tls")]
                 Arc::clone(&dot_probe_cache),
             );
             groups.insert(group_name.to_string(), dns_group);
@@ -254,8 +275,8 @@ impl DnsGroups {
 ///
 /// Both transport creation and the request itself are bounded by the
 /// remaining budget: a group whose upstreams are unreachable must fail
-/// fast instead of stalling the client while sockets or DoH bootstrap
-/// queries time out.
+/// fast instead of stalling the client while sockets or secure-upstream
+/// bootstrap queries time out.
 async fn query_group(
     group: &DnsGroup,
     request: &DnsPacket,
@@ -532,7 +553,9 @@ fn record_upstream_success(upstream: Option<Upstream>) {
     match upstream {
         Some(Upstream::Udp(transport)) => transport.state.record_success(),
         Some(Upstream::Tcp(transport)) => transport.state.record_success(),
+        #[cfg(feature = "dns-over-tls")]
         Some(Upstream::Dot(transport)) => transport.state.record_success(),
+        #[cfg(feature = "dns-over-https")]
         Some(Upstream::Doh(upstream)) => upstream.state.record_success(),
         None => {}
     }
@@ -575,6 +598,7 @@ async fn record_upstream_failure(
                 transport.state.record_failure();
             }
         }
+        #[cfg(feature = "dns-over-tls")]
         Some(Upstream::Dot(transport)) => {
             if is_probe {
                 record_transport_probe_failure(&transport.state);
@@ -582,6 +606,7 @@ async fn record_upstream_failure(
                 transport.state.record_failure();
             }
         }
+        #[cfg(feature = "dns-over-https")]
         Some(Upstream::Doh(upstream)) if is_transport_error(error) => {
             if is_probe {
                 log::debug!(
@@ -594,6 +619,7 @@ async fn record_upstream_failure(
             }
             upstream.state.record_failure();
         }
+        #[cfg(feature = "dns-over-https")]
         Some(Upstream::Doh(_)) => {
             // Protocol errors (SERVFAIL, HTTP 4xx, malformed replies) do not
             // indicate a broken transport; they must not affect health.
@@ -615,20 +641,25 @@ struct DnsGroup {
     blocking: bool,
     /// Configuration for recreating transports at runtime.
     nameservers: Vec<String>,
-    /// DoH hostname-to-IP mapping resolved at startup. `None` when the
-    /// daemon has no DoH nameserver configured.
-    doh_cache: Option<Arc<DohResolvCache>>,
+    /// Secure-upstream hostname-to-IP mapping resolved at startup. `None`
+    /// when the daemon has no hostname-based secure upstream configured.
+    #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+    bootstrap_cache: Option<Arc<BootstrapResolvCache>>,
     /// DoH retry/timeout policy configured in the `[doh]` section.
+    #[cfg(feature = "dns-over-https")]
     doh_options: DohOptions,
     /// Negative cache of the opportunistic DoT probe, shared by every group
     /// of the server.
+    #[cfg(feature = "dns-over-tls")]
     dot_probe_cache: Arc<DotProbeCache>,
 }
 
 struct GroupState {
     udp_transports: Vec<Arc<DnsUdpTransport>>,
     tcp_transports: Vec<Arc<DnsTcpTransport>>,
+    #[cfg(feature = "dns-over-tls")]
     dot_transports: Vec<Arc<DnsDotTransport>>,
+    #[cfg(feature = "dns-over-https")]
     doh_clients: Vec<Arc<DohUpstream>>,
 }
 
@@ -637,17 +668,21 @@ struct GroupState {
 enum CreatedUpstream {
     Udp(Arc<DnsUdpTransport>),
     Tcp(Arc<DnsTcpTransport>),
+    #[cfg(feature = "dns-over-tls")]
     Dot(Arc<DnsDotTransport>),
+    #[cfg(feature = "dns-over-https")]
     Doh(Arc<DohUpstream>),
 }
 
 /// A DoH upstream plus the shared health/cooldown state used to skip it
 /// while it is failing and to probe it for recovery.
+#[cfg(feature = "dns-over-https")]
 struct DohUpstream {
     client: DohClient,
     state: Arc<UpstreamState>,
 }
 
+#[cfg(feature = "dns-over-https")]
 impl DohUpstream {
     fn new(client: DohClient, server: &str, group: &str) -> Self {
         Self {
@@ -663,7 +698,9 @@ impl DohUpstream {
 enum Upstream {
     Udp(Arc<DnsUdpTransport>),
     Tcp(Arc<DnsTcpTransport>),
+    #[cfg(feature = "dns-over-tls")]
     Dot(Arc<DnsDotTransport>),
+    #[cfg(feature = "dns-over-https")]
     Doh(Arc<DohUpstream>),
 }
 
@@ -672,6 +709,7 @@ enum Upstream {
 /// drives both through this one handle.
 enum StreamTransport {
     Tcp(Arc<DnsTcpTransport>),
+    #[cfg(feature = "dns-over-tls")]
     Dot(Arc<DnsDotTransport>),
 }
 
@@ -679,6 +717,7 @@ impl StreamTransport {
     fn is_broken(&self) -> bool {
         match self {
             Self::Tcp(transport) => transport.is_broken(),
+            #[cfg(feature = "dns-over-tls")]
             Self::Dot(transport) => transport.is_broken(),
         }
     }
@@ -686,6 +725,7 @@ impl StreamTransport {
     fn state(&self) -> &Arc<UpstreamState> {
         match self {
             Self::Tcp(transport) => &transport.state,
+            #[cfg(feature = "dns-over-tls")]
             Self::Dot(transport) => &transport.state,
         }
     }
@@ -697,6 +737,7 @@ impl StreamTransport {
     ) -> Result<oneshot::Receiver<DnsPacket>, MudzError> {
         match self {
             Self::Tcp(transport) => transport.send_query(bytes, key).await,
+            #[cfg(feature = "dns-over-tls")]
             Self::Dot(transport) => transport.send_query(bytes, key).await,
         }
     }
@@ -704,6 +745,7 @@ impl StreamTransport {
     fn into_upstream(self) -> Upstream {
         match self {
             Self::Tcp(transport) => Upstream::Tcp(transport),
+            #[cfg(feature = "dns-over-tls")]
             Self::Dot(transport) => Upstream::Dot(transport),
         }
     }
@@ -718,36 +760,36 @@ type UpstreamQueryFuture =
     Pin<Box<dyn Future<Output = UpstreamResult> + Send + 'static>>;
 
 impl DnsGroup {
-    /// Test-only constructor with a private DoT probe cache. Production
-    /// groups share one cache through [`Self::with_dot_probe_cache`].
-    #[cfg(test)]
+    /// Test-only constructor with a private DoT probe cache.
+    #[cfg(all(test, feature = "dns-over-https", feature = "dns-over-tls"))]
     fn new(
         name: String,
         nameservers: Vec<String>,
         disable_ipv6: bool,
         blocking: bool,
-        doh_cache: Option<Arc<DohResolvCache>>,
+        bootstrap_cache: Option<Arc<BootstrapResolvCache>>,
         doh_options: DohOptions,
     ) -> Self {
-        Self::with_dot_probe_cache(
+        Self::new_internal(
             name,
             nameservers,
             disable_ipv6,
             blocking,
-            doh_cache,
+            bootstrap_cache,
             doh_options,
             Arc::new(DotProbeCache::default()),
         )
     }
 
-    fn with_dot_probe_cache(
+    fn new_internal(
         name: String,
         nameservers: Vec<String>,
         disable_ipv6: bool,
         blocking: bool,
-        doh_cache: Option<Arc<DohResolvCache>>,
-        doh_options: DohOptions,
-        dot_probe_cache: Arc<DotProbeCache>,
+        #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+        bootstrap_cache: Option<Arc<BootstrapResolvCache>>,
+        #[cfg(feature = "dns-over-https")] doh_options: DohOptions,
+        #[cfg(feature = "dns-over-tls")] dot_probe_cache: Arc<DotProbeCache>,
     ) -> Self {
         Self {
             name,
@@ -757,15 +799,20 @@ impl DnsGroup {
             state: tokio::sync::RwLock::new(GroupState {
                 udp_transports: Vec::new(),
                 tcp_transports: Vec::new(),
+                #[cfg(feature = "dns-over-tls")]
                 dot_transports: Vec::new(),
+                #[cfg(feature = "dns-over-https")]
                 doh_clients: Vec::new(),
             }),
             recreate_gate: CooldownGate::new(DNS_RETRY_COOLDOWN),
             disable_ipv6,
             blocking,
             nameservers,
-            doh_cache,
+            #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+            bootstrap_cache,
+            #[cfg(feature = "dns-over-https")]
             doh_options,
+            #[cfg(feature = "dns-over-tls")]
             dot_probe_cache,
         }
     }
@@ -780,18 +827,25 @@ impl DnsGroup {
     /// discard every already-created transport.
     async fn create_state(
         nameservers: &[String],
-        doh_cache: &Option<Arc<DohResolvCache>>,
+        #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+        bootstrap_cache: &Option<Arc<BootstrapResolvCache>>,
         group_name: &str,
         blocking: bool,
-        doh_options: DohOptions,
-        dot_probe_cache: &DotProbeCache,
+        #[cfg(feature = "dns-over-https")] doh_options: DohOptions,
+        #[cfg(feature = "dns-over-tls")] dot_probe_cache: &DotProbeCache,
     ) -> GroupState {
         let created = join_all(nameservers.iter().map(|srv| {
             Self::create_upstream(
                 srv,
-                doh_cache,
+                #[cfg(any(
+                    feature = "dns-over-https",
+                    feature = "dns-over-tls"
+                ))]
+                bootstrap_cache,
                 group_name,
+                #[cfg(feature = "dns-over-https")]
                 doh_options,
+                #[cfg(feature = "dns-over-tls")]
                 dot_probe_cache,
             )
         }))
@@ -799,7 +853,9 @@ impl DnsGroup {
 
         let mut udp_transports = Vec::new();
         let mut tcp_transports = Vec::new();
+        #[cfg(feature = "dns-over-tls")]
         let mut dot_transports = Vec::new();
+        #[cfg(feature = "dns-over-https")]
         let mut doh_clients = Vec::new();
 
         for upstream in created.into_iter().flatten() {
@@ -810,21 +866,24 @@ impl DnsGroup {
                 CreatedUpstream::Tcp(transport) => {
                     tcp_transports.push(transport);
                 }
+                #[cfg(feature = "dns-over-tls")]
                 CreatedUpstream::Dot(transport) => {
                     dot_transports.push(transport);
                 }
+                #[cfg(feature = "dns-over-https")]
                 CreatedUpstream::Doh(upstream) => {
                     doh_clients.push(upstream);
                 }
             }
         }
 
-        if udp_transports.is_empty()
-            && tcp_transports.is_empty()
-            && dot_transports.is_empty()
-            && doh_clients.is_empty()
-            && !blocking
-        {
+        let has_upstream =
+            !udp_transports.is_empty() || !tcp_transports.is_empty();
+        #[cfg(feature = "dns-over-tls")]
+        let has_upstream = has_upstream || !dot_transports.is_empty();
+        #[cfg(feature = "dns-over-https")]
+        let has_upstream = has_upstream || !doh_clients.is_empty();
+        if !has_upstream && !blocking {
             log::warn!(
                 "No upstream connections available for group '{}', will retry \
                  on next request",
@@ -835,7 +894,9 @@ impl DnsGroup {
         GroupState {
             udp_transports,
             tcp_transports,
+            #[cfg(feature = "dns-over-tls")]
             dot_transports,
+            #[cfg(feature = "dns-over-https")]
             doh_clients,
         }
     }
@@ -848,26 +909,34 @@ impl DnsGroup {
     /// ordering is also the preference order.
     async fn create_upstream(
         srv: &str,
-        doh_cache: &Option<Arc<DohResolvCache>>,
+        #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+        bootstrap_cache: &Option<Arc<BootstrapResolvCache>>,
         group_name: &str,
-        doh_options: DohOptions,
-        dot_probe_cache: &DotProbeCache,
+        #[cfg(feature = "dns-over-https")] doh_options: DohOptions,
+        #[cfg(feature = "dns-over-tls")] dot_probe_cache: &DotProbeCache,
     ) -> Option<CreatedUpstream> {
-        if srv.starts_with("https://") {
-            return match create_doh_client(srv, doh_cache, doh_options) {
-                Ok(client) => Some(CreatedUpstream::Doh(Arc::new(
-                    DohUpstream::new(client, srv, group_name),
-                ))),
-                Err(e) => {
-                    log::warn!(
-                        "Failed to create DoH client for '{}' in group '{}': \
-                         {e}",
-                        srv,
-                        group_name
-                    );
-                    None
-                }
-            };
+        #[cfg(feature = "dns-over-https")]
+        {
+            if srv.starts_with("https://") {
+                return match create_doh_client(
+                    srv,
+                    bootstrap_cache,
+                    doh_options,
+                ) {
+                    Ok(client) => Some(CreatedUpstream::Doh(Arc::new(
+                        DohUpstream::new(client, srv, group_name),
+                    ))),
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to create DoH client for '{}' in group \
+                             '{}': {e}",
+                            srv,
+                            group_name
+                        );
+                        None
+                    }
+                };
+            }
         }
 
         let nameserver = match NameserverEndpoint::parse(srv) {
@@ -885,11 +954,12 @@ impl DnsGroup {
         // A forced transport never falls back: a failure leaves the upstream
         // unavailable until the group retries after the cooldown.
         match nameserver.scheme {
+            #[cfg(feature = "dns-over-tls")]
             NameserverScheme::Tls => {
                 match Self::create_dot_transport(
                     srv,
                     &nameserver,
-                    doh_cache,
+                    bootstrap_cache,
                     group_name,
                 )
                 .await
@@ -989,6 +1059,16 @@ impl DnsGroup {
                     }
                 }
             }
+            #[cfg(not(feature = "dns-over-tls"))]
+            NameserverScheme::Tls => {
+                log::warn!(
+                    "DNS over TLS upstream '{}' in group '{}' requires the \
+                     'dns-over-tls' feature",
+                    srv,
+                    group_name
+                );
+                None
+            }
             NameserverScheme::Auto => {
                 // `Auto` is only produced for an IP literal: a bare
                 // hostname stays unsupported and a hostname endpoint is
@@ -1002,40 +1082,45 @@ impl DnsGroup {
                     );
                     return None;
                 };
-                let dot_addr =
-                    SocketAddr::new(ip, nameserver.port_or(DOT_PORT));
-                if !dot_probe_cache
-                    .is_unsupported(&dot_addr, nameserver.interface.as_deref())
+                #[cfg(feature = "dns-over-tls")]
                 {
-                    match Self::create_dot_transport(
-                        srv,
-                        &nameserver,
-                        doh_cache,
-                        group_name,
-                    )
-                    .await
-                    {
-                        Ok(transport) => {
-                            log::info!(
-                                "Upstream '{}' in group '{}' uses DNS over TLS",
-                                srv,
-                                group_name
-                            );
-                            return Some(CreatedUpstream::Dot(Arc::new(
-                                transport,
-                            )));
-                        }
-                        Err(e) => {
-                            log::debug!(
-                                "DoT not available for '{}' in group '{}': \
-                                 {e}; trying DNS over TCP",
-                                srv,
-                                group_name
-                            );
-                            dot_probe_cache.mark_unsupported(
-                                dot_addr,
-                                nameserver.interface.as_deref(),
-                            );
+                    let dot_addr =
+                        SocketAddr::new(ip, nameserver.port_or(DOT_PORT));
+                    if !dot_probe_cache.is_unsupported(
+                        &dot_addr,
+                        nameserver.interface.as_deref(),
+                    ) {
+                        match Self::create_dot_transport(
+                            srv,
+                            &nameserver,
+                            bootstrap_cache,
+                            group_name,
+                        )
+                        .await
+                        {
+                            Ok(transport) => {
+                                log::info!(
+                                    "Upstream '{}' in group '{}' uses DNS \
+                                     over TLS",
+                                    srv,
+                                    group_name
+                                );
+                                return Some(CreatedUpstream::Dot(Arc::new(
+                                    transport,
+                                )));
+                            }
+                            Err(e) => {
+                                log::debug!(
+                                    "DoT not available for '{}' in group \
+                                     '{}': {e}; trying DNS over TCP",
+                                    srv,
+                                    group_name
+                                );
+                                dot_probe_cache.mark_unsupported(
+                                    dot_addr,
+                                    nameserver.interface.as_deref(),
+                                );
+                            }
                         }
                     }
                 }
@@ -1100,10 +1185,11 @@ impl DnsGroup {
     /// during bootstrap and verifies the certificate against the hostname
     /// (sent as SNI); the pinned addresses are raced, so one blackholed
     /// address cannot consume the whole transport-creation budget.
+    #[cfg(feature = "dns-over-tls")]
     async fn create_dot_transport(
         srv: &str,
         endpoint: &NameserverEndpoint,
-        doh_cache: &Option<Arc<DohResolvCache>>,
+        bootstrap_cache: &Option<Arc<BootstrapResolvCache>>,
         group_name: &str,
     ) -> Result<DnsDotTransport, MudzError> {
         let port = endpoint.port_or(DOT_PORT);
@@ -1123,7 +1209,7 @@ impl DnsGroup {
             .await;
         };
 
-        let cache = doh_cache.as_ref().ok_or_else(|| {
+        let cache = bootstrap_cache.as_ref().ok_or_else(|| {
             MudzError::new(
                 ErrorKind::InvalidConfig,
                 format!(
@@ -1213,6 +1299,7 @@ impl DnsGroup {
             .filter(|t| t.is_broken())
             .cloned()
             .collect();
+        #[cfg(feature = "dns-over-tls")]
         let broken_dot: Vec<Arc<DnsDotTransport>> = state
             .dot_transports
             .iter()
@@ -1226,10 +1313,10 @@ impl DnsGroup {
             .cloned()
             .collect();
 
-        if !broken_udp.is_empty()
-            || !broken_dot.is_empty()
-            || !broken_tcp.is_empty()
-        {
+        let has_broken = !broken_udp.is_empty() || !broken_tcp.is_empty();
+        #[cfg(feature = "dns-over-tls")]
+        let has_broken = has_broken || !broken_dot.is_empty();
+        if has_broken {
             if !self.recreate_gate.try_acquire() {
                 log::debug!(
                     "Group '{}' transport retry cooldown ({}s remaining)",
@@ -1249,8 +1336,12 @@ impl DnsGroup {
             let nameservers: Vec<String> = broken_udp
                 .iter()
                 .map(|t| t.state.name().to_string())
-                .chain(broken_dot.iter().map(|t| t.state.name().to_string()))
                 .chain(broken_tcp.iter().map(|t| t.state.name().to_string()))
+                .collect();
+            #[cfg(feature = "dns-over-tls")]
+            let nameservers: Vec<String> = nameservers
+                .into_iter()
+                .chain(broken_dot.iter().map(|t| t.state.name().to_string()))
                 .collect();
             log::warn!(
                 "Group '{}': recreating {} broken upstream transport(s)",
@@ -1259,10 +1350,16 @@ impl DnsGroup {
             );
             let rebuilt = Self::create_state(
                 &nameservers,
-                &self.doh_cache,
+                #[cfg(any(
+                    feature = "dns-over-https",
+                    feature = "dns-over-tls"
+                ))]
+                &self.bootstrap_cache,
                 &self.name,
                 false,
+                #[cfg(feature = "dns-over-https")]
                 self.doh_options,
+                #[cfg(feature = "dns-over-tls")]
                 self.dot_probe_cache.as_ref(),
             )
             .await;
@@ -1273,6 +1370,7 @@ impl DnsGroup {
             state
                 .udp_transports
                 .retain(|t| !broken_udp.iter().any(|b| Arc::ptr_eq(b, t)));
+            #[cfg(feature = "dns-over-tls")]
             state
                 .dot_transports
                 .retain(|t| !broken_dot.iter().any(|b| Arc::ptr_eq(b, t)));
@@ -1280,8 +1378,10 @@ impl DnsGroup {
                 .tcp_transports
                 .retain(|t| !broken_tcp.iter().any(|b| Arc::ptr_eq(b, t)));
             state.udp_transports.extend(rebuilt.udp_transports);
-            state.dot_transports.extend(rebuilt.dot_transports);
             state.tcp_transports.extend(rebuilt.tcp_transports);
+            #[cfg(feature = "dns-over-tls")]
+            state.dot_transports.extend(rebuilt.dot_transports);
+            #[cfg(feature = "dns-over-https")]
             state.doh_clients.extend(rebuilt.doh_clients);
 
             let ok = Self::state_has_live(&state);
@@ -1311,10 +1411,13 @@ impl DnsGroup {
 
         *state = Self::create_state(
             &self.nameservers,
-            &self.doh_cache,
+            #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+            &self.bootstrap_cache,
             &self.name,
             false,
+            #[cfg(feature = "dns-over-https")]
             self.doh_options,
+            #[cfg(feature = "dns-over-tls")]
             self.dot_probe_cache.as_ref(),
         )
         .await;
@@ -1332,24 +1435,32 @@ impl DnsGroup {
     /// Broken transports are excluded: they are only kept until the
     /// recreation gate allows replacing them.
     fn state_has_live(state: &GroupState) -> bool {
-        state.udp_transports.iter().any(|t| !t.is_broken())
-            || state.tcp_transports.iter().any(|t| !t.is_broken())
-            || state.dot_transports.iter().any(|t| !t.is_broken())
-            || !state.doh_clients.is_empty()
+        let live = state.udp_transports.iter().any(|t| !t.is_broken())
+            || state.tcp_transports.iter().any(|t| !t.is_broken());
+        #[cfg(feature = "dns-over-tls")]
+        let live = live || state.dot_transports.iter().any(|t| !t.is_broken());
+        #[cfg(feature = "dns-over-https")]
+        let live = live || !state.doh_clients.is_empty();
+        live
     }
 
     /// Whether any attached transport must be replaced.
     fn state_has_broken(state: &GroupState) -> bool {
-        state.udp_transports.iter().any(|t| t.is_broken())
-            || state.tcp_transports.iter().any(|t| t.is_broken())
-            || state.dot_transports.iter().any(|t| t.is_broken())
+        let broken = state.udp_transports.iter().any(|t| t.is_broken())
+            || state.tcp_transports.iter().any(|t| t.is_broken());
+        #[cfg(feature = "dns-over-tls")]
+        let broken =
+            broken || state.dot_transports.iter().any(|t| t.is_broken());
+        broken
     }
 
     /// Drop pooled DoH connections and clear upstream failure state after
     /// the system resumed from suspend.
     async fn handle_resume(&self) {
+        #[cfg(feature = "dns-over-tls")]
         self.dot_probe_cache.clear();
         let state = self.state.read().await;
+        #[cfg(feature = "dns-over-https")]
         for upstream in &state.doh_clients {
             upstream.client.invalidate_pool().await;
             upstream.state.reset();
@@ -1363,6 +1474,7 @@ impl DnsGroup {
         for tcp in &state.tcp_transports {
             tcp.state.mark_broken();
         }
+        #[cfg(feature = "dns-over-tls")]
         for dot in &state.dot_transports {
             dot.state.mark_broken();
         }
@@ -1382,8 +1494,10 @@ impl DnsGroup {
     /// recreation gate is cleared so that happens immediately instead of
     /// after the retry cooldown.
     async fn handle_network_change(&self) {
+        #[cfg(feature = "dns-over-tls")]
         self.dot_probe_cache.clear();
         let state = self.state.read().await;
+        #[cfg(feature = "dns-over-https")]
         for upstream in &state.doh_clients {
             upstream.client.invalidate_pool().await;
             upstream.state.reset();
@@ -1396,6 +1510,7 @@ impl DnsGroup {
             transport.state.mark_broken();
             transport.state.reset();
         }
+        #[cfg(feature = "dns-over-tls")]
         for transport in &state.dot_transports {
             transport.state.mark_broken();
             transport.state.reset();
@@ -1538,13 +1653,14 @@ impl DnsGroup {
         let stream_transports = state
             .tcp_transports
             .iter()
-            .map(|t| StreamTransport::Tcp(Arc::clone(t)))
-            .chain(
-                state
-                    .dot_transports
-                    .iter()
-                    .map(|t| StreamTransport::Dot(Arc::clone(t))),
-            );
+            .map(|t| StreamTransport::Tcp(Arc::clone(t)));
+        #[cfg(feature = "dns-over-tls")]
+        let stream_transports = stream_transports.chain(
+            state
+                .dot_transports
+                .iter()
+                .map(|t| StreamTransport::Dot(Arc::clone(t))),
+        );
         for transport in stream_transports {
             if transport.is_broken() {
                 skipped_dead += 1;
@@ -1560,6 +1676,7 @@ impl DnsGroup {
             }
             let protocol = match &transport {
                 StreamTransport::Tcp(_) => "TCP",
+                #[cfg(feature = "dns-over-tls")]
                 StreamTransport::Dot(_) => "DoT",
             };
             let rx = match transport.send_query(&query_bytes, &key).await {
@@ -1607,6 +1724,7 @@ impl DnsGroup {
 
         // Send to all live DoH clients. Dead upstreams are skipped; the
         // cooldown policy lets one probe through per window.
+        #[cfg(feature = "dns-over-https")]
         for doh in &state.doh_clients {
             if doh.state.is_broken() {
                 skipped_dead += 1;
@@ -1761,12 +1879,13 @@ async fn create_udp_socket(
     Ok(socket)
 }
 
+#[cfg(feature = "dns-over-https")]
 fn create_doh_client(
     srv: &str,
-    doh_cache: &Option<Arc<DohResolvCache>>,
+    bootstrap_cache: &Option<Arc<BootstrapResolvCache>>,
     options: DohOptions,
 ) -> Result<DohClient, MudzError> {
-    let cache = doh_cache.clone().ok_or_else(|| {
+    let cache = bootstrap_cache.clone().ok_or_else(|| {
         MudzError::new(
             ErrorKind::InvalidConfig,
             format!(
@@ -1789,7 +1908,7 @@ fn is_fatal_io_error(e: &std::io::Error) -> bool {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dns-over-https", feature = "dns-over-tls"))]
 impl DnsGroup {
     /// Test helper: report the number of live UDP / TCP / DoT / DoH
     /// transports.
@@ -1804,6 +1923,6 @@ impl DnsGroup {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dns-over-https", feature = "dns-over-tls"))]
 #[path = "unit_tests/group.rs"]
 mod tests;

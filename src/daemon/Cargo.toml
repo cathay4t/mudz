@@ -13,8 +13,13 @@ autotests = false
 name = "mudzd"
 path = "main.rs"
 
+[features]
+default = ["dns-over-https", "dns-over-tls"]
+dns-over-https = ["mudz/dns-over-https"]
+dns-over-tls = ["mudz/dns-over-tls"]
+
 [dependencies]
-mudz = { version = "0.1", path = "../lib" }
+mudz = { version = "0.1", path = "../lib", default-features = false }
 tokio.workspace = true
 log.workspace = true
 env_logger.workspace = true

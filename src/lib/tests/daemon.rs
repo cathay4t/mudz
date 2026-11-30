@@ -5,10 +5,12 @@
 //! covering traditional (non-EDNS) and EDNS queries against a stable domain,
 //! for both a plain-UDP fallback and a DoH fallback.
 
+#[cfg(feature = "dns-over-https")]
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::{
     fs,
     io::{Read, Write},
-    net::{Ipv4Addr, Ipv6Addr, TcpStream, UdpSocket},
+    net::{TcpStream, UdpSocket},
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -27,8 +29,11 @@ const BIND: &str = "127.0.0.1:53530";
 static SERVER_LOCK: Mutex<()> = Mutex::new(());
 
 // i.root-servers.net has stable A/AAAA records that never change.
+#[cfg(feature = "dns-over-https")]
 const DOMAIN: &str = "i.root-servers.net";
+#[cfg(feature = "dns-over-https")]
 const EXPECTED_A: &str = "192.36.148.17";
+#[cfg(feature = "dns-over-https")]
 const EXPECTED_AAAA: &str = "2001:7fe::53";
 
 fn write_config(fallback_nameservers: &str, doh_section: &str) {
@@ -122,6 +127,7 @@ fn wait_until_listening() {
     }
 }
 
+#[cfg(feature = "dns-over-https")]
 fn first_a(resp: &DnsPacket) -> Option<String> {
     resp.answers
         .iter()
@@ -130,6 +136,7 @@ fn first_a(resp: &DnsPacket) -> Option<String> {
         .map(|octets| Ipv4Addr::from(octets).to_string())
 }
 
+#[cfg(feature = "dns-over-https")]
 fn first_aaaa(resp: &DnsPacket) -> Option<String> {
     resp.answers
         .iter()
@@ -163,6 +170,7 @@ fn tcp_query(query: &DnsPacket) -> DnsPacket {
 
 /// Run the full query suite against whatever fallback the current
 /// `/tmp/test_mudz.conf` selects.
+#[cfg(feature = "dns-over-https")]
 fn run_query_suite() {
     let server = start_server();
     let client = DnsUdpClient::new(BIND).expect("failed to create client");
@@ -329,6 +337,7 @@ fn test_daemon_resolves_over_tcp() {
     drop(server);
 }
 
+#[cfg(feature = "dns-over-https")]
 #[test]
 fn test_daemon_resolves_via_udp_then_doh_fallback() {
     // Declared first so it is dropped last, removing the config file only

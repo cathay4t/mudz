@@ -30,6 +30,7 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "dns-over-tls")]
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
     io::{
@@ -39,6 +40,7 @@ use tokio::{
     net::{TcpSocket, TcpStream},
     sync::{Mutex as AsyncMutex, oneshot},
 };
+#[cfg(feature = "dns-over-tls")]
 use tokio_rustls::TlsConnector;
 
 use super::{
@@ -48,15 +50,18 @@ use super::{
 use crate::{DnsClass, DnsPacket, DnsType, ErrorKind, MudzError};
 
 /// The concrete TLS stream that carries one RFC 7858 connection.
+#[cfg(feature = "dns-over-tls")]
 type DotStream = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// Plain DNS over TCP (RFC 7766) transport.
 pub(crate) type DnsTcpTransport = DnsStreamTransport<TcpStream>;
 /// DNS over TLS (RFC 7858) transport.
+#[cfg(feature = "dns-over-tls")]
 pub(crate) type DnsDotTransport = DnsStreamTransport<DotStream>;
 
 /// Standard DNS over TLS port (RFC 7858), used when the configuration does
 /// not pin a port.
+#[cfg(feature = "dns-over-tls")]
 pub(crate) const DOT_PORT: u16 = 853;
 /// Bounded TCP connect for a stream transport. Kept short so an IP that does
 /// not offer the transport (connect refused, or silently dropped) falls back
@@ -65,6 +70,7 @@ const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Bounded TLS handshake after a successful connect. A real DoT server
 /// completes well within this; the budget only bounds a handshake that is
 /// going to fail (e.g. a port that speaks non-TLS plaintext).
+#[cfg(feature = "dns-over-tls")]
 const DOT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Bounded framed write. A peer that stops reading can fill the socket
 /// buffer and block `write_all` indefinitely; the group sends to every
@@ -495,6 +501,7 @@ fn tcp_connector(
 /// Factory for a DNS-over-TLS connection (RFC 7858). Re-running the TLS
 /// handshake on reconnect verifies the certificate exactly like the initial
 /// connect, so a peer cannot substitute a different identity after a close.
+#[cfg(feature = "dns-over-tls")]
 fn dot_connector(
     addr: SocketAddr,
     server_name: ServerName<'static>,
@@ -531,6 +538,7 @@ impl DnsStreamTransport<TcpStream> {
     }
 }
 
+#[cfg(feature = "dns-over-tls")]
 impl DnsStreamTransport<DotStream> {
     /// Connect to `addr` and establish a DNS-over-TLS (RFC 7858) transport.
     /// The TLS handshake is both the DoT probe and the working connection; a
@@ -626,6 +634,7 @@ async fn timeout_connect(
 
 /// Bounded TLS handshake with webpki bundled roots and the server name pinned
 /// to the endpoint (RFC 7858 clients verify the server cert as usual).
+#[cfg(feature = "dns-over-tls")]
 async fn timeout_handshake(
     connector: &TlsConnector,
     server_name: ServerName<'static>,
@@ -656,6 +665,7 @@ async fn timeout_handshake(
 /// is the crate's default (ring, per the `rustls` features in Cargo.toml),
 /// which the plain `ClientConfig::builder()` installs/resolves. No client
 /// authentication — RFC 7858 does not require it for a public DNS query.
+#[cfg(feature = "dns-over-tls")]
 fn dot_client_config() -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -666,7 +676,7 @@ fn dot_client_config() -> Arc<ClientConfig> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dns-over-https", feature = "dns-over-tls"))]
 impl<S> DnsStreamTransport<S> {
     /// Test helper: whether the background receive loop has exited, without
     /// blocking on the connection lock.

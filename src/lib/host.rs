@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+use std::net::IpAddr;
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{Ipv4Addr, Ipv6Addr},
 };
 
 use crate::{DnsClass, DnsPacket, DnsResourceRecord, DnsType};
@@ -139,6 +141,7 @@ impl HostsFile {
         }
     }
 
+    #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
     pub(crate) fn lookup_ips(&self, domain: &str) -> Vec<IpAddr> {
         let mut ips = Vec::new();
         if let Some(ipv4s) = self.a_records.get(domain) {

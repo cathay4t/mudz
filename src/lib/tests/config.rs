@@ -2,6 +2,7 @@
 
 use mudz::MudzConfig;
 
+#[cfg(feature = "dns-over-https")]
 #[test]
 fn test_doh_options_defaults() {
     let config_str = r#"
@@ -23,6 +24,7 @@ nameservers = ["223.5.5.5"]
     assert_eq!(doh.idle_timeout, 60);
 }
 
+#[cfg(feature = "dns-over-https")]
 #[test]
 fn test_doh_options_custom_values() {
     let config_str = r#"
@@ -49,6 +51,7 @@ idle_timeout = 30
     assert_eq!(doh.idle_timeout, 30);
 }
 
+#[cfg(feature = "dns-over-https")]
 #[test]
 fn test_invalid_doh_options_rejected() {
     let cases = [
@@ -130,6 +133,7 @@ disable_ipv6 = true
     assert!(google_group.disable_ipv6);
 }
 
+#[cfg(feature = "dns-over-https")]
 #[test]
 fn test_doh_fallback_without_doh_section_rejected() {
     let config_str = r#"
@@ -153,6 +157,7 @@ nameservers = ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
     );
 }
 
+#[cfg(feature = "dns-over-https")]
 #[test]
 fn test_doh_fallback_with_doh_section_accepted() {
     let config_str = r#"
@@ -175,6 +180,7 @@ nameservers = ["223.5.5.5", "119.29.29.29"]
     );
 }
 
+#[cfg(feature = "dns-over-https")]
 #[test]
 fn test_doh_in_group_with_doh_section_accepted() {
     let config_str = r#"
@@ -201,6 +207,7 @@ domains = ["google.com"]
     );
 }
 
+#[cfg(feature = "dns-over-https")]
 #[test]
 fn test_doh_nameservers_rejected_if_not_ip() {
     let config_str = r#"
@@ -220,6 +227,7 @@ nameservers = ["https://dns.google/dns-query"]
     );
 }
 
+#[cfg(feature = "dns-over-https")]
 #[test]
 fn test_mixed_fallback_with_doh_accepted() {
     let config_str = r#"
@@ -256,5 +264,23 @@ nameservers = ["8.8.8.8"]
         result.is_ok(),
         "Expected valid config with plain IP fallback and no [doh] section, \
          got: {result:?}"
+    );
+}
+
+#[cfg(not(feature = "dns-over-https"))]
+#[test]
+fn test_doh_fallback_requires_feature() {
+    let config_str = r#"
+[fallback]
+nameservers = ["https://dns.alidns.com/dns-query"]
+"#;
+    let config: MudzConfig =
+        toml::from_str(config_str).expect("parse DoH config");
+    let err = config
+        .validate()
+        .expect_err("DoH must be rejected without its feature");
+    assert!(
+        err.to_string().contains("dns-over-https"),
+        "error must name the feature: {err}"
     );
 }

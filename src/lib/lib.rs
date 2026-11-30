@@ -22,18 +22,25 @@
 //! available outside the crate.
 //!
 //! [`MudzServer::new`] validates the configuration, binds the listening
-//! sockets and resolves the DoH bootstrap hostnames, so an error means
-//! nothing is listening. [`MudzServer::run`] then serves queries until
+//! sockets and resolves configured secure-upstream hostnames, so an error
+//! means nothing is listening. [`MudzServer::run`] then serves queries until
 //! `SIGINT`/`SIGTERM`; embedders that own their shutdown path use
 //! [`MudzServer::run_with_shutdown`] instead. Both take the server by value
 //! and release the sockets before returning, so a configuration change is
 //! handled by stopping the running server and creating a new one. Live
 //! reconfiguration is not supported.
+//!
+//! DNS over HTTPS and DNS over TLS are independent Cargo features. Both are
+//! enabled by default. A build without them uses only the plain UDP/TCP
+//! resolver and omits the HTTP and TLS dependency stacks.
 
 mod bind;
+#[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+mod bootstrap;
 mod cache;
 mod client;
 mod config;
+#[cfg(feature = "dns-over-https")]
 mod doh;
 mod endpoint;
 mod error;

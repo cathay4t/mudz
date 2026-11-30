@@ -3,12 +3,16 @@
 //! Unit tests of the configuration helpers that are not part of the public
 //! API.
 
+#[cfg(feature = "dns-over-tls")]
 use std::net::{IpAddr, Ipv4Addr};
 
-use super::{
-    MudzConfig, MudzDohConfig, MudzFallbackConfig, extract_doh_hostname,
-};
+#[cfg(feature = "dns-over-tls")]
+use super::MudzDohConfig;
+#[cfg(feature = "dns-over-https")]
+use super::extract_doh_hostname;
+use super::{MudzConfig, MudzFallbackConfig};
 
+#[cfg(feature = "dns-over-https")]
 #[test]
 fn test_extract_doh_hostname() {
     assert_eq!(
@@ -32,6 +36,7 @@ fn test_extract_doh_hostname() {
     assert_eq!(extract_doh_hostname("https:///path"), None);
 }
 
+#[cfg(feature = "dns-over-tls")]
 #[test]
 fn test_tls_hostname_requires_doh_bootstrap() {
     let mut config = MudzConfig {
@@ -58,6 +63,7 @@ fn test_tls_hostname_requires_doh_bootstrap() {
         .expect("tls://hostname with a [doh] bootstrap must be valid");
 }
 
+#[cfg(feature = "dns-over-tls")]
 #[test]
 fn test_tls_ip_literal_does_not_require_doh_bootstrap() {
     let config = MudzConfig {
@@ -107,6 +113,7 @@ fn test_invalid_nameservers_are_rejected() {
 }
 
 /// Every supported nameserver form must still pass validation.
+#[cfg(all(feature = "dns-over-https", feature = "dns-over-tls"))]
 #[test]
 fn test_valid_nameservers_are_accepted() {
     let config = MudzConfig {

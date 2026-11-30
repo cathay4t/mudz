@@ -12,23 +12,39 @@ rust-version.workspace = true
 name = "mudz"
 path = "lib.rs"
 
+[features]
+default = ["dns-over-https", "dns-over-tls"]
+dns-over-https = [
+    "dep:data-encoding",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-rustls",
+    "dep:hyper-util",
+    "dep:tower-service",
+]
+dns-over-tls = [
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
+]
+
 [dependencies]
-data-encoding.workspace = true
+data-encoding = { workspace = true, optional = true }
 futures-util.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-rustls.workspace = true
-hyper-util.workspace = true
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-rustls = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 libc.workspace = true
 log.workspace = true
 rand.workspace = true
-rustls.workspace = true
+rustls = { workspace = true, optional = true }
 serde.workspace = true
-tokio-rustls.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 tokio.workspace = true
 toml.workspace = true
-tower-service.workspace = true
-webpki-roots.workspace = true
+tower-service = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
 env_logger.workspace = true

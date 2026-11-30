@@ -2,10 +2,10 @@
 
 //! Parsing of configured upstream nameserver addresses.
 //!
-//! A nameserver is a DoH URL (`https://...`), an IP literal (`10.0.0.1`,
-//! `2001:db8::1`), an `ip:port` pair, a bracketed IPv6 form
-//! (`[2001:db8::1]`, `[2001:db8::1]:853`), or an endpoint prefixed with a
-//! transport scheme:
+//! A nameserver is a DoH URL (`https://...`) when `dns-over-https` is
+//! enabled, an IP literal (`10.0.0.1`, `2001:db8::1`), an `ip:port` pair, a
+//! bracketed IPv6 form (`[2001:db8::1]`, `[2001:db8::1]:853`), or an
+//! endpoint prefixed with a transport scheme:
 //!
 //! * `tls://` - DNS over TLS only, no fallback. An IP literal or a hostname is
 //!   accepted; a hostname is verified through SNI and its DNS-name certificate
@@ -17,17 +17,19 @@
 //! `192.0.2.1:53%eth0` or `[2001:db8::1]:53%eth0`. The transport socket is
 //! then bound to that interface, so the query can only leave through it.
 //!
-//! A bare IP address has no forced transport and tries DoT, then DNS over
-//! TCP, then UDP. Every transport that connects to a nameserver must agree on
-//! the address mapping: when the configuration pins a port, all attempts use
-//! it, and without a port each transport uses its protocol default. This
-//! module is the single source of truth for that mapping.
+//! A bare IP address has no forced transport and tries DoT when
+//! `dns-over-tls` is enabled, then DNS over TCP, then UDP. Every transport
+//! that connects to a nameserver must agree on the address mapping: when the
+//! configuration pins a port, all attempts use it, and without a port each
+//! transport uses its protocol default. This module is the single source of
+//! truth for that mapping.
 
 use std::{
     net::{IpAddr, SocketAddr},
     str::FromStr as _,
 };
 
+#[cfg(feature = "dns-over-tls")]
 use rustls::pki_types::DnsName;
 
 use crate::{ErrorKind, MudzError};
@@ -52,6 +54,7 @@ pub(crate) enum NameserverAddress {
     Ip(IpAddr),
     /// A DNS hostname. Resolved through the `[doh]` bootstrap nameservers at
     /// startup; only DoT can verify the server identity for a hostname.
+    #[cfg_attr(not(feature = "dns-over-tls"), allow(dead_code))]
     Hostname(String),
 }
 
@@ -82,7 +85,7 @@ impl NameserverEndpoint {
     /// A hostname is accepted only for `tls://`: plain TCP and UDP would
     /// need a resolution step but have no way to verify the server identity,
     /// so they remain IP-only. Hostnames are resolved through the `[doh]`
-    /// bootstrap nameservers (see [`super::doh::bootstrap_doh_cache`]).
+    /// bootstrap nameservers.
     pub(crate) fn parse(nameserver: &str) -> Result<Self, MudzError> {
         let srv = nameserver.trim();
         let (scheme, rest) = if let Some(rest) = srv.strip_prefix("tls://") {
@@ -94,6 +97,17 @@ impl NameserverEndpoint {
         } else {
             (NameserverScheme::Auto, srv)
         };
+
+        #[cfg(not(feature = "dns-over-tls"))]
+        if scheme == NameserverScheme::Tls {
+            return Err(MudzError::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "DNS over TLS nameserver '{nameserver}' requires the \
+                     'dns-over-tls' feature"
+                ),
+            ));
+        }
 
         // `ip:port%interface` / `[ipv6]:port%interface`. The interface is
         // resolved when the transport socket is created, not here, so an
@@ -144,6 +158,7 @@ impl NameserverEndpoint {
             });
         }
 
+        #[cfg(feature = "dns-over-tls")]
         if scheme == NameserverScheme::Tls {
             return Self::parse_tls_hostname(nameserver, rest);
         }
@@ -160,6 +175,7 @@ impl NameserverEndpoint {
     }
 
     /// Parse the hostname (and optional port) of a `tls://hostname` entry.
+    #[cfg(feature = "dns-over-tls")]
     fn parse_tls_hostname(
         nameserver: &str,
         rest: &str,

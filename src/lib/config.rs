@@ -99,8 +99,9 @@ impl Default for MudzMainConfig {
 pub struct MudzFallbackConfig {
     /// Upstream DNS servers for fallback.
     ///
-    /// Each entry is a DoH URL, a bare IP address (try DoT, then DNS over
-    /// TCP, then UDP), or an IP address with a forced `tls://`, `tcp://` or
+    /// Each entry is a DoH URL when `dns-over-https` is enabled, a bare IP
+    /// address (try DoT when `dns-over-tls` is enabled, then DNS over TCP,
+    /// then UDP), or an IP address with a forced `tls://`, `tcp://` or
     /// `udp://` scheme.
     pub nameservers: Vec<String>,
     /// Disable AAAA queries for fallback servers
@@ -118,7 +119,7 @@ impl MudzFallbackConfig {
     }
 }
 
-/// Configuration for the [doh] section. Provides plain IP nameservers for
+/// Configuration for the `[doh]` section. Provides plain IP nameservers for
 /// resolving DoH server hostnames and `tls://hostname` DoT endpoints.
 /// Mandatory if any nameserver uses either.
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
@@ -191,8 +192,9 @@ impl Default for MudzDohConfig {
 pub struct MudzGroupConfig {
     /// Nameservers in this group.
     ///
-    /// Each entry is a DoH URL, a bare IP address (try DoT, then DNS over
-    /// TCP, then UDP), or an IP address with a forced `tls://`, `tcp://` or
+    /// Each entry is a DoH URL when `dns-over-https` is enabled, a bare IP
+    /// address (try DoT when `dns-over-tls` is enabled, then DNS over TCP,
+    /// then UDP), or an IP address with a forced `tls://`, `tcp://` or
     /// `udp://` scheme.
     pub nameservers: Vec<String>,
     /// Domains that should be routed to this group, empty means reply NXDOMAIN
@@ -305,7 +307,7 @@ impl MudzConfig {
     /// 2. Group domains cannot overlap
     /// 3. Every nameserver must be a DoH URL, an IP literal with an optional
     ///    transport scheme, or a `tls://hostname` endpoint
-    /// 4. If any nameserver uses DoH or a `tls://hostname`, the [doh] section
+    /// 4. If any nameserver uses DoH or a `tls://hostname`, the `[doh]` section
     ///    must be present with plain IP nameservers
     pub fn validate(&self) -> Result<(), MudzError> {
         self.validate_group_names()?;
@@ -330,12 +332,22 @@ impl MudzConfig {
             .chain(self.groups.values().flat_map(|g| g.nameservers.iter()));
         for nameserver in nameservers {
             if nameserver.starts_with("https://") {
+                #[cfg(not(feature = "dns-over-https"))]
+                return Err(MudzError::new(
+                    ErrorKind::InvalidConfig,
+                    format!(
+                        "DoH nameserver '{nameserver}' requires the \
+                         'dns-over-https' feature"
+                    ),
+                ));
+                #[cfg(feature = "dns-over-https")]
                 if extract_doh_hostname(nameserver).is_none() {
                     return Err(MudzError::new(
                         ErrorKind::InvalidConfig,
                         format!("Invalid DoH URL: {nameserver}"),
                     ));
                 }
+                #[cfg(feature = "dns-over-https")]
                 continue;
             }
             NameserverEndpoint::parse(nameserver)?;
@@ -477,6 +489,7 @@ impl MudzConfig {
 
 /// Extract lowercase hostname from a DoH URL
 /// (e.g., "https://dns.alidns.com/dns-query" -> "dns.alidns.com")
+#[cfg(feature = "dns-over-https")]
 pub(crate) fn extract_doh_hostname(url: &str) -> Option<String> {
     let without_scheme = url.strip_prefix("https://")?;
     let hostname = without_scheme.split('/').next()?;

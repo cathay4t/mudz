@@ -10,10 +10,11 @@ use std::{
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{net::UdpSocket, sync::mpsc::UnboundedReceiver};
 
+#[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+use super::bootstrap::BootstrapResolvCache;
 use super::{
     cache::{CACHE_GC_INTERVAL, DnsCacheStore},
     config::MudzConfig,
-    doh::DohResolvCache,
     group::DnsGroups,
     host::HostsFile,
     notify::MudzServerEvent,
@@ -63,7 +64,8 @@ impl DnsResolver {
         config: MudzConfig,
         socket: Arc<UdpSocket>,
         hosts: Arc<HostsFile>,
-        doh_cache: Option<Arc<DohResolvCache>>,
+        #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+        bootstrap_cache: Option<Arc<BootstrapResolvCache>>,
         mut events: UnboundedReceiver<MudzServerEvent>,
     ) {
         let mut cache = DnsCacheStore::new(config.main.max_cache_size);
@@ -75,7 +77,11 @@ impl DnsResolver {
         }
         let mut cli_index: HashMap<CliIndexKey, Vec<PendingClient>> =
             HashMap::new();
-        let groups = Arc::new(DnsGroups::new(config, doh_cache));
+        let groups = Arc::new(DnsGroups::new(
+            config,
+            #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+            bootstrap_cache,
+        ));
 
         let mut cache_gc = tokio::time::interval(CACHE_GC_INTERVAL);
         // The first tick of a tokio interval completes immediately; skip it
@@ -134,7 +140,7 @@ impl DnsResolver {
                     if let Some(suspended) = resume_detector.poll() {
                         log::info!(
                             "Detected resume from suspend after {}s; \
-                             resetting DoH connections",
+                             resetting persistent upstream connections",
                             suspended.as_secs()
                         );
                         groups.handle_resume().await;

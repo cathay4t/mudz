@@ -8,10 +8,9 @@
 //! * The plain-TCP transport is exercised against local fake upstreams,
 //!   including the peer-initiated idle close (RFC 7766 section 6.2.3) that must
 //!   trigger a transparent reconnect instead of a transport teardown.
-//! * `test_dot_upstream_end_to_end` is a real network exercise against the
-//!   public Alidns DoT endpoint (`223.5.5.5:853`); it is `#[ignore]`d so `cargo
-//!   test` stays hermetic. Run with `cargo test -- --ignored` when network
-//!   access to port 853 is available.
+//! * With `dns-over-tls`, `test_dot_upstream_end_to_end` is a real network
+//!   exercise against the public Alidns DoT endpoint (`223.5.5.5:853`); it is
+//!   `#[ignore]`d so `cargo test` stays hermetic.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -419,6 +418,7 @@ async fn test_tcp_failed_reconnect_marks_broken() {
 /// (unlike `client::DnsUdpClient`, which has no TLS) to keep it in the same
 /// module as `DnsDotTransport` without exposing it in the public API.
 #[tokio::test]
+#[cfg(feature = "dns-over-tls")]
 #[ignore = "requires outbound connectivity to 223.5.5.5:853 and a trusted cert"]
 async fn test_dot_upstream_end_to_end() {
     let dot_addr: SocketAddr = "223.5.5.5:853".parse().expect("literal");

@@ -1083,7 +1083,7 @@ async fn test_blocking_group_is_not_retried_through_fallback() {
 fn test_doh_upstream(name: &str) -> Arc<DohUpstream> {
     let client = DohClient::new(
         "https://doh.test/dns-query",
-        Arc::new(DohResolvCache::new(HashMap::new())),
+        Arc::new(BootstrapResolvCache::new(HashMap::new())),
         DohOptions::default(),
     )
     .expect("create test DoH client");
@@ -1432,7 +1432,7 @@ async fn test_group_routes_tls_hostname() {
         }),
         groups: HashMap::new(),
     };
-    let cache = crate::doh::bootstrap_doh_cache(&config, &HostsFile::empty())
+    let cache = crate::bootstrap::bootstrap_cache(&config, &HostsFile::empty())
         .await
         .expect("the DoT hostname must resolve through the bootstrap servers");
     let groups = DnsGroups::new(config, cache);

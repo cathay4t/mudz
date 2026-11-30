@@ -8,9 +8,10 @@ use tokio::{
     task::JoinSet,
 };
 
+#[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+use super::bootstrap::{self, BootstrapResolvCache};
 use super::{
     config::MudzConfig,
-    doh::{self, DohResolvCache},
     host::HostsFile,
     listener::{DnsTcpListener, DnsUdpListener},
     notify::{MudzNotifier, MudzServerEvent},
@@ -61,18 +62,19 @@ pub(crate) struct DnsQueryPacket {
 /// The embeddable DNS cache server.
 ///
 /// [`MudzServer::new`] validates the configuration, binds the listening
-/// sockets and resolves the DoH bootstrap addresses, so a returned server is
-/// ready to serve. The server owns its sockets: once the future returned by
-/// [`MudzServer::run`] or [`MudzServer::run_with_shutdown`] finishes, the
-/// bound addresses are free again.
+/// sockets and resolves secure-upstream bootstrap addresses, so a returned
+/// server is ready to serve. The server owns its sockets: once the future
+/// returned by [`MudzServer::run`] or [`MudzServer::run_with_shutdown`]
+/// finishes, the bound addresses are free again.
 pub struct MudzServer {
     socket: Arc<UdpSocket>,
     tcp_listener: Option<Arc<TcpListener>>,
     config: MudzConfig,
     hosts: Arc<HostsFile>,
-    /// DoH hostname-to-IP mapping resolved before the server starts. `None`
-    /// when no DoH nameserver is configured.
-    doh_cache: Option<Arc<DohResolvCache>>,
+    /// Secure-upstream hostname-to-IP mapping resolved before the server
+    /// starts. `None` when no hostname-based secure upstream is configured.
+    #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+    bootstrap_cache: Option<Arc<BootstrapResolvCache>>,
     /// Kept so the event channel stays open for the whole serving lifetime
     /// even when the embedder drops every [`MudzNotifier`] handle; clones
     /// are handed out by [`MudzServer::notifier`].
@@ -102,16 +104,16 @@ impl MudzServer {
             );
         }
 
-        // DoH server hostnames are resolved once here, through the plain-IP
-        // [doh] nameservers, and pinned for the process lifetime. A failure
-        // is fatal: the DoH client uses the pinned mapping instead of the
-        // system resolver, so no DoH query could ever succeed without it.
         let hosts = Arc::new(if config.main.load_etc_hosts {
             HostsFile::new()
         } else {
             HostsFile::empty()
         });
-        let doh_cache = doh::bootstrap_doh_cache(&config, &hosts).await?;
+        // Secure-upstream hostnames are resolved once here, through the
+        // plain-IP [doh] nameservers, and pinned for the process lifetime.
+        #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+        let bootstrap_cache =
+            bootstrap::bootstrap_cache(&config, &hosts).await?;
 
         let socket_addr =
             config.main.udp_bind.parse::<SocketAddr>().map_err(|e| {
@@ -160,7 +162,8 @@ impl MudzServer {
             tcp_listener,
             config,
             hosts,
-            doh_cache,
+            #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+            bootstrap_cache,
             event_sender,
             events,
         })
@@ -220,7 +223,8 @@ impl MudzServer {
             self.config.clone(),
             Arc::clone(&self.socket),
             Arc::clone(&self.hosts),
-            self.doh_cache.clone(),
+            #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+            self.bootstrap_cache.clone(),
             self.events,
         ));
 
