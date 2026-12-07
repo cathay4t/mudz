@@ -52,7 +52,7 @@ pub(crate) enum NameserverScheme {
 pub(crate) enum NameserverAddress {
     /// An IP literal, connectable without resolution.
     Ip(IpAddr),
-    /// A DNS hostname. Resolved through the `[doh]` bootstrap nameservers at
+    /// A DNS hostname. Resolved through the `doh` bootstrap nameservers at
     /// startup; only DoT can verify the server identity for a hostname.
     #[cfg_attr(not(feature = "dns-over-tls"), allow(dead_code))]
     Hostname(String),
@@ -84,7 +84,7 @@ impl NameserverEndpoint {
     ///
     /// A hostname is accepted only for `tls://`: plain TCP and UDP would
     /// need a resolution step but have no way to verify the server identity,
-    /// so they remain IP-only. Hostnames are resolved through the `[doh]`
+    /// so they remain IP-only. Hostnames are resolved through the `doh`
     /// bootstrap nameservers.
     pub(crate) fn parse(nameserver: &str) -> Result<Self, MudzError> {
         let srv = nameserver.trim();

@@ -21,7 +21,7 @@ use mudz::{
     DnsType, DnsUdpClient, MudzConfig, MudzServer,
 };
 
-const CONF_PATH: &str = "/tmp/test_mudz.conf";
+const CONF_PATH: &str = "/tmp/test_mudz.yml";
 const BIND: &str = "127.0.0.1:53530";
 
 /// All end-to-end tests bind the same `BIND` port, so they must not run
@@ -38,8 +38,8 @@ const EXPECTED_AAAA: &str = "2001:7fe::53";
 
 fn write_config(fallback_nameservers: &str, doh_section: &str) {
     let content = format!(
-        "[main]\nudp_bind = \"{BIND}\"\nmax_cache_size = 1024\nlog_level = \
-         \"error\"\n\n[fallback]\nnameservers = \
+        "main:\n  udp_bind: \"{BIND}\"\n  max_cache_size: 1024\n  log_level: \
+         \"error\"\nfallback:\n  nameservers: \
          [{fallback_nameservers}]\n{doh_section}"
     );
     fs::write(CONF_PATH, content).expect("failed to write test config");
@@ -169,7 +169,7 @@ fn tcp_query(query: &DnsPacket) -> DnsPacket {
 }
 
 /// Run the full query suite against whatever fallback the current
-/// `/tmp/test_mudz.conf` selects.
+/// `/tmp/test_mudz.yml` selects.
 #[cfg(feature = "dns-over-https")]
 fn run_query_suite() {
     let server = start_server();
@@ -352,7 +352,7 @@ fn test_daemon_resolves_via_udp_then_doh_fallback() {
     // Phase 2: DoH fallback (bootstrapped through a plain IP nameserver).
     write_config(
         "\"https://dns.alidns.com/dns-query\"",
-        "[doh]\nnameservers = [\"223.5.5.5\"]\n",
+        "doh:\n  nameservers: [\"223.5.5.5\"]\n",
     );
     run_query_suite();
 }

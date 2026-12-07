@@ -48,7 +48,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
     "ring",
 ] }
 webpki-roots = "1.0"
-toml = "0.8"
+rmsd_yaml = "0.3"
 tower-service = "0.3"
 
 [workspace.dependencies.tokio]

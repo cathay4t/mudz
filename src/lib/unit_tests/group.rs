@@ -607,7 +607,7 @@ async fn test_forced_stream_schemes_have_no_fallback() {
 }
 
 /// `tls://hostname` depends on the startup-pinned bootstrap cache. Config
-/// validation rejects this combination without a [doh] section, but the
+/// validation rejects this combination without a doh section, but the
 /// group must also fail gracefully rather than panicking or falling back.
 #[tokio::test]
 async fn test_dot_hostname_without_bootstrap_cache_fails() {
@@ -1410,7 +1410,7 @@ async fn test_group_routes_ip_via_dot() {
     );
 }
 
-/// `tls://hostname` is resolved through the plain-IP `[doh]` bootstrap
+/// `tls://hostname` is resolved through the plain-IP `doh` bootstrap
 /// nameservers at startup, then connects to the pinned address while the
 /// certificate is verified against the hostname (SNI + DNS SANs).
 ///

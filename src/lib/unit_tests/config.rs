@@ -48,10 +48,10 @@ fn test_tls_hostname_requires_doh_bootstrap() {
     };
     let err = config
         .validate()
-        .expect_err("tls://hostname requires the [doh] bootstrap");
+        .expect_err("tls://hostname requires the doh bootstrap");
     assert!(
-        err.to_string().contains("[doh]"),
-        "error must mention the missing [doh] section: {err}"
+        err.to_string().contains("doh"),
+        "error must mention the missing doh section: {err}"
     );
 
     config.doh = Some(MudzDohConfig {
@@ -60,7 +60,7 @@ fn test_tls_hostname_requires_doh_bootstrap() {
     });
     config
         .validate()
-        .expect("tls://hostname with a [doh] bootstrap must be valid");
+        .expect("tls://hostname with a doh bootstrap must be valid");
 }
 
 #[cfg(feature = "dns-over-tls")]

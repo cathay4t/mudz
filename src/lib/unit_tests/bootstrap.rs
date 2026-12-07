@@ -190,9 +190,9 @@ async fn test_bootstrap_without_doh_section_fails() {
     let err = bootstrap_cache(&config, &HostsFile::new())
         .await
         .err()
-        .expect("DoH without a [doh] section must fail startup");
+        .expect("DoH without a doh section must fail startup");
     assert!(
-        err.to_string().contains("[doh]"),
-        "error must mention the missing [doh] section: {err}"
+        err.to_string().contains("doh"),
+        "error must mention the missing doh section: {err}"
     );
 }

@@ -3,7 +3,7 @@
 //! Startup resolution for hostname-based secure upstreams.
 //!
 //! DoH URLs and `tls://hostname` DoT endpoints cannot use the system
-//! resolver. Their addresses are resolved once through the plain-IP `[doh]`
+//! resolver. Their addresses are resolved once through the plain-IP `doh`
 //! bootstrap nameservers and pinned for the process lifetime.
 
 use std::{
@@ -27,7 +27,7 @@ const BOOTSTRAP_NAMESERVER_PORT: u16 = 53;
 /// Startup-pinned resolver for upstream hostnames.
 ///
 /// The mapping is resolved once before the daemon starts serving and never
-/// changes, so no lock or refresh task is involved. The `[doh]` bootstrap
+/// changes, so no lock or refresh task is involved. The `doh` bootstrap
 /// nameservers exist precisely because the system resolver cannot be used for
 /// these hostnames.
 pub(crate) struct BootstrapResolvCache {
@@ -127,13 +127,13 @@ pub(crate) async fn bootstrap_cache(
     let doh_cfg = config.doh.as_ref().ok_or_else(|| {
         MudzError::new(
             ErrorKind::InvalidConfig,
-            "DoH/DoT hostnames are configured but no [doh] section found",
+            "DoH/DoT hostnames are configured but no doh section found",
         )
     })?;
     if doh_cfg.nameservers.is_empty() {
         return Err(MudzError::new(
             ErrorKind::InvalidConfig,
-            "[doh] section must have at least one nameserver",
+            "doh section must have at least one nameserver",
         ));
     }
     let nameservers: Vec<SocketAddr> = doh_cfg
@@ -158,7 +158,7 @@ pub(crate) async fn bootstrap_cache(
     Ok(Some(Arc::new(BootstrapResolvCache::new(store))))
 }
 
-/// Resolve one bootstrap hostname through the plain-IP `[doh]` nameservers.
+/// Resolve one bootstrap hostname through the plain-IP `doh` nameservers.
 ///
 /// `/etc/hosts` entries win over DNS, mirroring the resolver's own query
 /// handling. AAAA queries are skipped when `disable_ipv6` is set.

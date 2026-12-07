@@ -9,7 +9,7 @@ use env_logger::Builder;
 use log::LevelFilter;
 use mudz::{ErrorKind, MudzConfig, MudzError, MudzServer};
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/mudz/mudz.conf";
+const DEFAULT_CONFIG_PATH: &str = "/etc/mudz/mudz.config.yml";
 
 /// Builds the daemon's log filter.
 ///

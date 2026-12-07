@@ -48,7 +48,7 @@ const QUERY_BUDGET: Duration = Duration::from_secs(5);
 static PORT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Build the runtime configuration the way an embedder does: plain Rust
-/// structs, no TOML file and no `MudzConfig::from_file`.
+/// structs, no YAML file and no `MudzConfig::from_file`.
 fn embedded_config() -> MudzConfig {
     let mut config = MudzConfig::default();
     config.main = MudzMainConfig::new(

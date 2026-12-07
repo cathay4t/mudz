@@ -9,7 +9,7 @@
 //! use mudz::{MudzConfig, MudzServer};
 //!
 //! # async fn run() -> Result<(), mudz::MudzError> {
-//! let config = MudzConfig::from_file("/etc/mudz/mudz.conf")?;
+//! let config = MudzConfig::from_file("/etc/mudz/mudz.config.yml")?;
 //! let server = MudzServer::new(config).await?;
 //! server.run().await
 //! # }

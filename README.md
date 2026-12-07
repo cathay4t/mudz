@@ -19,7 +19,7 @@
   UDP when `dns-over-tls` is enabled. Without that feature it tries TCP and
   then UDP. An explicit port is used for every attempt; without one, DoT
   uses 853 and TCP/UDP use 53. A `tls://hostname` endpoint is resolved once
-  at startup through the plain-IP nameservers in the `[doh]` section, which
+  at startup through the plain-IP nameservers in the `doh` section, which
   is mandatory when a hostname is used. The fallback of a bare IP address is
   unencrypted, so an on-path attacker can block DoT and force the plaintext
   transports; use `tls://hostname` or `tls://IP` to require DNS over TLS.
@@ -50,7 +50,7 @@ the required feature.
 
 ```bash
 sudo mkdir /etc/mudz
-sudo cp -fv mudz.conf.example /etc/mudz/mudz.conf
+sudo cp -fv mudz.config.example.yml /etc/mudz/mudz.config.yml
 cargo build --release
 sudo systemctl stop mudz.service
 sudo cp -fv target/release/mudzd /usr/bin/
@@ -68,7 +68,7 @@ it with `MudzConfig::from_file()`) and hand it to `MudzServer`:
 use mudz::{MudzConfig, MudzServer};
 
 # async fn run() -> Result<(), mudz::MudzError> {
-let config = MudzConfig::from_file("/etc/mudz/mudz.conf")?;
+let config = MudzConfig::from_file("/etc/mudz/mudz.config.yml")?;
 let server = MudzServer::new(config).await?; // validates, binds, bootstraps
 server.run().await // blocks until SIGINT/SIGTERM
 # }
@@ -88,7 +88,7 @@ apply, are reported through a `MudzNotifier` handle:
 
 ```rust,no_run
 # async fn run() -> Result<(), mudz::MudzError> {
-# let config = mudz::MudzConfig::from_file("/etc/mudz/mudz.conf")?;
+# let config = mudz::MudzConfig::from_file("/etc/mudz/mudz.config.yml")?;
 let server = mudz::MudzServer::new(config).await?;
 // Hand this handle to whatever owns the host network state.
 let notifier = server.notifier();
@@ -107,60 +107,69 @@ SERVFAIL until their retry backoff elapsed.
 
 ## Configuration
 
-```toml
-[main]
-# Which UDP socket to listen
-udp_bind = "127.0.0.1:53"
-# Which TCP socket to listen (optional; defaults to udp_bind). DNS over TCP
-# is required by RFC 7766: clients retry over TCP when a UDP reply is
-# truncated (TC bit), e.g. bind-utils `host` with answers over 512 bytes.
-tcp_bind = "127.0.0.1:53"
-# Maximum number of cache entries. 0 disables caching, queries are still
-# forwarded to the upstream nameservers.
-max_cache_size = 4096
-# Answer A/AAAA queries from /etc/hosts before forwarding them.
-load_etc_hosts = true
-# Log level (trace, debug, info, warn, error)
-log_level = "info"
+Configuration is YAML parsed with the `rmsd_yaml` crate. TOML configuration
+files are not supported. The daemon reads `/etc/mudz/mudz.config.yml` by
+default.
 
-[fallback]
-# Send out DNS request to all nameservers simultaneously, and reply to user
-# once got any valid reply
-nameservers = ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
-disable_ipv6 = true
+```yaml
+main:
+  # Which UDP socket to listen on
+  udp_bind: "127.0.0.1:53"
+  # Which TCP socket to listen on (optional; defaults to udp_bind). DNS over
+  # TCP is required by RFC 7766: clients retry over TCP when a UDP reply is
+  # truncated (TC bit), e.g. bind-utils `host` with answers over 512 bytes.
+  tcp_bind: "127.0.0.1:53"
+  # Maximum number of cache entries. 0 disables caching, queries are still
+  # forwarded to the upstream nameservers.
+  max_cache_size: 4096
+  # Answer A/AAAA queries from /etc/hosts before forwarding them.
+  load_etc_hosts: true
+  # Log level (trace, debug, info, warn, error)
+  log_level: "info"
 
-# To resolve DoH/DoT hostnames via plain UDP, use the [doh] section.
+fallback:
+  # Send out DNS request to all nameservers simultaneously, and reply to user
+  # once got any valid reply
+  nameservers:
+    - "https://dns.alidns.com/dns-query"
+    - "https://doh.pub/dns-query"
+  disable_ipv6: true
+
+# To resolve DoH/DoT hostnames via plain UDP, use the doh section.
 # Mandatory if any nameserver is a DoH URL or tls://hostname.
-[doh]
-nameservers = ["223.5.5.5", "119.29.29.29"]
-disable_ipv6 = false
+doh:
+  nameservers:
+    - "223.5.5.5"
+    - "119.29.29.29"
+  disable_ipv6: false
 
 # Redirect user's request on these domains to specified nameservers instead of
 # fallback ones. If none of a group's nameservers can answer (unreachable,
 # timing out, or replying SERVFAIL), the request is retried through the
 # fallback nameservers.
-[group.google]
-nameservers = ["8.8.8.8", "https://dns.google/dns-query"]
-domains = [
-    "google.com",
-    "youtube.com",
-]
+group:
+  google:
+    nameservers:
+      - "8.8.8.8"
+      - "https://dns.google/dns-query"
+    domains:
+      - "google.com"
+      - "youtube.com"
 
-[group.company]
-nameservers = ["10.0.0.1"]
-domains = [
-    "fish-touching.net",
-]
-# Don't send AAAA queries to this nameserver
-disable_ipv6 = true
+  company:
+    nameservers:
+      - "10.0.0.1"
+    domains:
+      - "fish-touching.net"
+    # Don't send AAAA queries to this nameserver
+    disable_ipv6: true
 
-# Return NXDOMAIN for these domains without sending any upstream query
-# (useful for blocking domains)
-[group.blocked]
-nameservers = []
-domains = [
-    "ads.example.com",
-]
+  # Return NXDOMAIN for these domains without sending any upstream query
+  # (useful for blocking domains)
+  blocked:
+    nameservers: []
+    domains:
+      - "ads.example.com"
 ```
 
 ## License

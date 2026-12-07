@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, fs, net::IpAddr, path::Path};
+use std::{collections::HashMap, fs, net::IpAddr, path::Path, str::FromStr};
 
 use serde::Deserialize;
 
@@ -119,7 +119,7 @@ impl MudzFallbackConfig {
     }
 }
 
-/// Configuration for the `[doh]` section. Provides plain IP nameservers for
+/// Configuration for the `doh` section. Provides plain IP nameservers for
 /// resolving DoH server hostnames and `tls://hostname` DoT endpoints.
 /// Mandatory if any nameserver uses either.
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
@@ -221,7 +221,7 @@ impl MudzGroupConfig {
 
 /// Configuration of the DNS cache server.
 ///
-/// It can be loaded from a TOML file with [`MudzConfig::from_file`] or built
+/// It can be loaded from a YAML file with [`MudzConfig::from_file`] or built
 /// for embedding the server into another daemon. Because the struct is
 /// `#[non_exhaustive]`, build it with [`MudzConfig::default`] followed by
 /// field assignments, or with [`MudzConfig::new`]:
@@ -244,7 +244,7 @@ pub struct MudzConfig {
     pub fallback: MudzFallbackConfig,
     /// DoH resolver settings (mandatory if any nameserver is a DoH URL)
     pub doh: Option<MudzDohConfig>,
-    /// Named upstream groups, keyed by group name (from [group.*] sections)
+    /// Named upstream groups, keyed by group name (from the `group` map)
     #[serde(rename = "group")]
     pub groups: HashMap<String, MudzGroupConfig>,
 }
@@ -265,7 +265,7 @@ impl MudzConfig {
         }
     }
 
-    /// Load configuration from a TOML file
+    /// Load configuration from a YAML file
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, MudzError> {
         let path_ref = path.as_ref();
         let content = fs::read_to_string(path_ref).map_err(|e| {
@@ -278,8 +278,13 @@ impl MudzConfig {
                 ),
             )
         })?;
-        Self::validate_unique_group_names(&content)?;
-        let config = toml::from_str::<Self>(&content).map_err(|e| {
+        let document = rmsd_yaml::Value::from_str(&content).map_err(|e| {
+            MudzError::new(
+                ErrorKind::InvalidConfig,
+                format!("Failed to parse config: {e}"),
+            )
+        })?;
+        let config = rmsd_yaml::from_value::<Self>(document).map_err(|e| {
             MudzError::new(
                 ErrorKind::InvalidConfig,
                 format!("Failed to parse config: {e}"),
@@ -307,7 +312,7 @@ impl MudzConfig {
     /// 2. Group domains cannot overlap
     /// 3. Every nameserver must be a DoH URL, an IP literal with an optional
     ///    transport scheme, or a `tls://hostname` endpoint
-    /// 4. If any nameserver uses DoH or a `tls://hostname`, the `[doh]` section
+    /// 4. If any nameserver uses DoH or a `tls://hostname`, the `doh` section
     ///    must be present with plain IP nameservers
     pub fn validate(&self) -> Result<(), MudzError> {
         self.validate_group_names()?;
@@ -365,15 +370,15 @@ impl MudzConfig {
             return Err(MudzError::new(
                 ErrorKind::InvalidConfig,
                 format!(
-                    "[doh] timeout must be between 1 and \
-                     {MAX_DOH_TIMEOUT_SEC} seconds"
+                    "doh.timeout must be between 1 and {MAX_DOH_TIMEOUT_SEC} \
+                     seconds"
                 ),
             ));
         }
         if doh.retries > MAX_DOH_RETRIES {
             return Err(MudzError::new(
                 ErrorKind::InvalidConfig,
-                format!("[doh] retries must not exceed {MAX_DOH_RETRIES}"),
+                format!("doh.retries must not exceed {MAX_DOH_RETRIES}"),
             ));
         }
         if doh.keepalive_interval > 0
@@ -381,14 +386,14 @@ impl MudzConfig {
         {
             return Err(MudzError::new(
                 ErrorKind::InvalidConfig,
-                "[doh] keepalive_timeout must be smaller than \
-                 keepalive_interval",
+                "doh.keepalive_timeout must be smaller than \
+                 doh.keepalive_interval",
             ));
         }
         if doh.idle_timeout == 0 {
             return Err(MudzError::new(
                 ErrorKind::InvalidConfig,
-                "[doh] idle_timeout must be at least 1 second",
+                "doh.idle_timeout must be at least 1 second",
             ));
         }
         Ok(())
@@ -421,28 +426,8 @@ impl MudzConfig {
         Ok(())
     }
 
-    /// Validate that there are no duplicate group names in the raw TOML
-    /// content. serde's HashMap silently overwrites duplicates, so we check
-    /// before parsing.
-    fn validate_unique_group_names(content: &str) -> Result<(), MudzError> {
-        let mut seen = std::collections::HashSet::new();
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("[group.") && trimmed.ends_with(']') {
-                let name = trimmed[7..trimmed.len() - 1].trim();
-                if !name.is_empty() && !seen.insert(name) {
-                    return Err(MudzError::new(
-                        ErrorKind::InvalidConfig,
-                        format!("Duplicate DNS cache group name: {name}"),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Validate that if any nameserver uses DoH or a `tls://hostname`, a
-    /// [doh] section with plain IP nameservers is present
+    /// `doh` section with plain IP nameservers is present
     fn validate_bootstrap_nameservers(&self) -> Result<(), MudzError> {
         let nameservers = self
             .fallback
@@ -468,8 +453,8 @@ impl MudzConfig {
             None => {
                 return Err(MudzError::new(
                     ErrorKind::InvalidConfig,
-                    "DoH or DoT hostnames are configured but no [doh] section \
-                     found. Please add a [doh] section with plain IP \
+                    "DoH or DoT hostnames are configured but no doh section \
+                     found. Please add a doh section with plain IP \
                      nameservers to resolve them",
                 ));
             }
@@ -477,7 +462,7 @@ impl MudzConfig {
                 if doh.nameservers.is_empty() {
                     return Err(MudzError::new(
                         ErrorKind::InvalidConfig,
-                        "[doh] section must have at least one nameserver",
+                        "doh section must have at least one nameserver",
                     ));
                 }
             }

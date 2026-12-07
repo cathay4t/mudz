@@ -1,7 +1,10 @@
 # Changelog
 ## [Unreleased]
 ### Breaking changes
- - N/A
+ - Configuration files are now YAML parsed with `rmsd_yaml`; TOML
+   configuration is no longer supported. The example file is now
+   `mudz.config.example.yml`, and the daemon reads
+   `/etc/mudz/mudz.config.yml` by default.
 ### New Features
  - library: Embedders can report a host network change (for example a new
    default gateway) through `MudzServer::notifier()`, so upstream groups

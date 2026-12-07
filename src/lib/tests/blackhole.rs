@@ -44,19 +44,19 @@ const UPSTREAM: &str = "192.0.2.153";
 /// The A record the fake upstream answers with after recovery.
 const FAKE_ANSWER: [u8; 4] = [192, 0, 2, 200];
 
-const BLACKHOLE_CONF: &str = "/tmp/test_mudz_blackhole.conf";
+const BLACKHOLE_CONF: &str = "/tmp/test_mudz_blackhole.yml";
 const BLACKHOLE_BIND: &str = "127.0.0.1:53531";
-const SILENT_CONF: &str = "/tmp/test_mudz_silent.conf";
+const SILENT_CONF: &str = "/tmp/test_mudz_silent.yml";
 const SILENT_BIND: &str = "127.0.0.1:53532";
 /// Deaf UDP socket acting as a silent (never answering) upstream.
 const SILENT_UPSTREAM: &str = "127.0.0.1:53533";
-const REFUSED_CONF: &str = "/tmp/test_mudz_refused.conf";
+const REFUSED_CONF: &str = "/tmp/test_mudz_refused.yml";
 const REFUSED_BIND: &str = "127.0.0.1:53534";
 /// Upstream port with nothing listening: the kernel answers every datagram
 /// with ICMP port-unreachable, latching ECONNREFUSED on the transport
 /// socket, which is fatal for its receive loop.
 const REFUSED_UPSTREAM: &str = "127.0.0.1:53535";
-const FALLBACK_CONF: &str = "/tmp/test_mudz_fallback.conf";
+const FALLBACK_CONF: &str = "/tmp/test_mudz_fallback.yml";
 const FALLBACK_BIND: &str = "127.0.0.1:53545";
 /// Deaf socket standing in for a matched group's unreachable upstream.
 const FALLBACK_GROUP_UPSTREAM: &str = "127.0.0.1:53546";
@@ -378,30 +378,30 @@ impl Drop for FakeUpstream {
 
 fn write_blackhole_config() {
     let content = format!(
-        "[main]\nudp_bind = \"{BLACKHOLE_BIND}\"\nmax_cache_size = \
-         1024\nlog_level = \"debug\"\n\n[fallback]\nnameservers = \
-         [\"{BLACKHOLE_FALLBACK}\"]\n\n[group.corp]\nnameservers = \
-         [\"{UPSTREAM}\"]\ndomains = [\"corp.example\"]\n"
+        "main:\n  udp_bind: \"{BLACKHOLE_BIND}\"\n  max_cache_size: 1024\n  \
+         log_level: \"debug\"\nfallback:\n  nameservers: \
+         [\"{BLACKHOLE_FALLBACK}\"]\ngroup:\n  corp:\n    nameservers: \
+         [\"{UPSTREAM}\"]\n    domains: [\"corp.example\"]\n"
     );
     fs::write(BLACKHOLE_CONF, content).expect("write blackhole config");
 }
 
 fn write_silent_config() {
     let content = format!(
-        "[main]\nudp_bind = \"{SILENT_BIND}\"\nmax_cache_size = \
-         1024\nlog_level = \"debug\"\n\n[fallback]\nnameservers = \
-         [\"{SILENT_FALLBACK}\"]\n\n[group.silent]\nnameservers = \
-         [\"{SILENT_UPSTREAM}\"]\ndomains = [\"silent.example\"]\n"
+        "main:\n  udp_bind: \"{SILENT_BIND}\"\n  max_cache_size: 1024\n  \
+         log_level: \"debug\"\nfallback:\n  nameservers: \
+         [\"{SILENT_FALLBACK}\"]\ngroup:\n  silent:\n    nameservers: \
+         [\"{SILENT_UPSTREAM}\"]\n    domains: [\"silent.example\"]\n"
     );
     fs::write(SILENT_CONF, content).expect("write silent config");
 }
 
 fn write_refused_config() {
     let content = format!(
-        "[main]\nudp_bind = \"{REFUSED_BIND}\"\nmax_cache_size = \
-         1024\nlog_level = \"debug\"\n\n[fallback]\nnameservers = \
-         [\"{REFUSED_UPSTREAM}\"]\n\n[group.refused]\nnameservers = \
-         [\"{REFUSED_UPSTREAM}\"]\ndomains = [\"refused.example\"]\n"
+        "main:\n  udp_bind: \"{REFUSED_BIND}\"\n  max_cache_size: 1024\n  \
+         log_level: \"debug\"\nfallback:\n  nameservers: \
+         [\"{REFUSED_UPSTREAM}\"]\ngroup:\n  refused:\n    nameservers: \
+         [\"{REFUSED_UPSTREAM}\"]\n    domains: [\"refused.example\"]\n"
     );
     fs::write(REFUSED_CONF, content).expect("write refused config");
 }
@@ -410,10 +410,10 @@ fn write_refused_config() {
 /// group points at the live fake upstream.
 fn write_fallback_config() {
     let content = format!(
-        "[main]\nudp_bind = \"{FALLBACK_BIND}\"\nmax_cache_size = \
-         1024\nlog_level = \"debug\"\n\n[fallback]\nnameservers = \
-         [\"{FALLBACK_UPSTREAM}\"]\n\n[group.corp]\nnameservers = \
-         [\"{FALLBACK_GROUP_UPSTREAM}\"]\ndomains = [\"corp.example\"]\n"
+        "main:\n  udp_bind: \"{FALLBACK_BIND}\"\n  max_cache_size: 1024\n  \
+         log_level: \"debug\"\nfallback:\n  nameservers: \
+         [\"{FALLBACK_UPSTREAM}\"]\ngroup:\n  corp:\n    nameservers: \
+         [\"{FALLBACK_GROUP_UPSTREAM}\"]\n    domains: [\"corp.example\"]\n"
     );
     fs::write(FALLBACK_CONF, content).expect("write fallback config");
 }

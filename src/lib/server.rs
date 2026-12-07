@@ -110,7 +110,7 @@ impl MudzServer {
             HostsFile::empty()
         });
         // Secure-upstream hostnames are resolved once here, through the
-        // plain-IP [doh] nameservers, and pinned for the process lifetime.
+        // plain-IP doh nameservers, and pinned for the process lifetime.
         #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
         let bootstrap_cache =
             bootstrap::bootstrap_cache(&config, &hosts).await?;

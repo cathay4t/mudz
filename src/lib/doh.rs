@@ -439,7 +439,7 @@ async fn send_request(
 /// [`BootstrapResolvCache`].
 ///
 /// The system resolver is never consulted: DoH hostnames are resolved once at
-/// startup through the plain-IP `[doh]` nameservers, and the resulting
+/// startup through the plain-IP `doh` nameservers, and the resulting
 /// addresses are used for the lifetime of the process.
 #[derive(Clone)]
 struct PinnedTcpConnector {

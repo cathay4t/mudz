@@ -645,7 +645,7 @@ struct DnsGroup {
     /// when the daemon has no hostname-based secure upstream configured.
     #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
     bootstrap_cache: Option<Arc<BootstrapResolvCache>>,
-    /// DoH retry/timeout policy configured in the `[doh]` section.
+    /// DoH retry/timeout policy configured in the `doh` section.
     #[cfg(feature = "dns-over-https")]
     doh_options: DohOptions,
     /// Negative cache of the opportunistic DoT probe, shared by every group
@@ -1213,7 +1213,7 @@ impl DnsGroup {
             MudzError::new(
                 ErrorKind::InvalidConfig,
                 format!(
-                    "DoT hostname '{hostname}' requires a [doh] section with \
+                    "DoT hostname '{hostname}' requires a doh section with \
                      plain IP nameservers for resolution"
                 ),
             )
@@ -1889,8 +1889,8 @@ fn create_doh_client(
         MudzError::new(
             ErrorKind::InvalidConfig,
             format!(
-                "DoH server '{}' configured but no startup bootstrap from \
-                 [doh] nameservers available",
+                "DoH server '{}' configured but no startup bootstrap from doh \
+                 nameservers available",
                 srv
             ),
         )

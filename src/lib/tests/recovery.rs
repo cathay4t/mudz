@@ -25,11 +25,11 @@ use mudz::{
 /// Ports and config path for the long-outage test.
 const BIND_A: &str = "127.0.0.1:53541";
 const UPSTREAM_A: &str = "127.0.0.1:53542";
-const CONF_A: &str = "/tmp/test_mudz_recovery_a.conf";
+const CONF_A: &str = "/tmp/test_mudz_recovery_a.yml";
 /// Ports and config path for the repeated-outages test.
 const BIND_B: &str = "127.0.0.1:53543";
 const UPSTREAM_B: &str = "127.0.0.1:53544";
-const CONF_B: &str = "/tmp/test_mudz_recovery_b.conf";
+const CONF_B: &str = "/tmp/test_mudz_recovery_b.yml";
 const FAKE_ANSWER: [u8; 4] = [10, 11, 12, 13];
 
 static LOGGER: Once = Once::new();
@@ -246,8 +246,8 @@ fn query(
 fn test_long_outage_recreates_stuck_transport() {
     init_logger();
     let conf = format!(
-        "[main]\nudp_bind = \"{BIND_A}\"\nmax_cache_size = 1024\nlog_level = \
-         \"warn\"\n\n[fallback]\nnameservers = [\"{UPSTREAM_A}\"]\n"
+        "main:\n  udp_bind: \"{BIND_A}\"\n  max_cache_size: 1024\n  \
+         log_level: \"warn\"\nfallback:\n  nameservers: [\"{UPSTREAM_A}\"]\n"
     );
     std::fs::write(CONF_A, conf).expect("write config");
 
@@ -300,8 +300,8 @@ fn test_long_outage_recreates_stuck_transport() {
 fn test_live_upstream_recovery_after_repeated_outages() {
     init_logger();
     let conf = format!(
-        "[main]\nudp_bind = \"{BIND_B}\"\nmax_cache_size = 1024\nlog_level = \
-         \"warn\"\n\n[fallback]\nnameservers = [\"{UPSTREAM_B}\"]\n"
+        "main:\n  udp_bind: \"{BIND_B}\"\n  max_cache_size: 1024\n  \
+         log_level: \"warn\"\nfallback:\n  nameservers: [\"{UPSTREAM_B}\"]\n"
     );
     std::fs::write(CONF_B, conf).expect("write config");
 

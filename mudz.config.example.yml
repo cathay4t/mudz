@@ -1,0 +1,79 @@
+main:
+  # Which UDP socket to listen on
+  udp_bind: "127.0.0.1:53"
+  # Which TCP socket to listen on (optional). DNS over TCP is required by
+  # RFC 7766: clients retry over TCP when a UDP reply is truncated (TC bit).
+  # Defaults to the same address as udp_bind.
+  # tcp_bind: "127.0.0.1:53"
+  # Maximum number of cache entries. 0 disables caching, queries are still
+  # forwarded to the upstream nameservers.
+  max_cache_size: 4096
+  # Answer A/AAAA queries from /etc/hosts before forwarding them
+  load_etc_hosts: true
+  # Log level (trace, debug, info, warn, error)
+  log_level: "info"
+
+fallback:
+  # Send out DNS request to all nameservers simultaneously, and reply to user
+  # once got any valid reply.
+  #
+  # Nameservers can be:
+  #   - DoH URLs: "https://dns.alidns.com/dns-query"
+  #   - Bare IP addresses: try DoT, then DNS over TCP, then UDP
+  #   - "tls://IP[:port]" or "tls://hostname[:port]" to force DNS over TLS
+  #     (a hostname is verified via SNI and needs the doh bootstrap below)
+  #   - "tcp://IP[:port]" or "udp://IP[:port]" to force plain TCP/UDP
+  # To force an upstream through a specific interface, append it after the
+  # port: "192.168.0.1:53%eth0" or "[2001:db8::1]:53%eth0".
+  # An explicit port is used for every attempt; without one, DoT uses 853 and
+  # DNS over TCP/UDP use 53.
+  nameservers:
+    - "https://dns.alidns.com/dns-query"
+    - "https://doh.pub/dns-query"
+  disable_ipv6: false
+
+# To resolve DoH/DoT server hostnames, use these UDP nameservers only.
+# Mandatory if a DoH server or tls://hostname is used.
+doh:
+  nameservers:
+    - "223.5.5.5"
+    - "119.29.29.29"
+  # Do not resolve DoH server hostnames with IPv6
+  disable_ipv6: false
+  # Overall timeout in seconds for one DoH lookup, including retries
+  # timeout: 5
+  # Retries after the first DoH attempt
+  # retries: 1
+  # HTTP/2 keepalive ping interval in seconds (0 disables keepalive)
+  # keepalive_interval: 20
+  # Seconds to wait for a keepalive acknowledgement
+  # keepalive_timeout: 5
+  # Seconds an idle pooled DoH connection may stay open
+  # idle_timeout: 60
+
+# Redirect user's request on these domains to specified nameservers instead of
+# fallback ones. If none of a group's nameservers can answer, the request is
+# retried through the fallback nameservers.
+group:
+  google:
+    nameservers:
+      - "8.8.8.8"
+      - "https://dns.google/dns-query"
+    domains:
+      - "google.com"
+      - "youtube.com"
+
+  company:
+    nameservers:
+      - "10.0.0.1"
+    domains:
+      - "fish-touching.net"
+    # Don't send AAAA queries to this nameserver
+    disable_ipv6: true
+
+  # Return NXDOMAIN for these domains without sending any upstream query
+  # (useful for blocking domains)
+  blocked:
+    nameservers: []
+    domains:
+      - "ads.example.com"
