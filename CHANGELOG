@@ -24,6 +24,9 @@
    reachable again, which defeated the new network-change notification
    (a group without any usable upstream transport answers a synthetic
    SERVFAIL).
+ - library: DoH `Retry-After` values in HTTP-date form are now honoured
+   instead of ignored. All three HTTP date formats are accepted, and a
+   date in the past retries immediately.
 ## [0.1.0] - 2026-09-13
 ### Breaking changes
  - N/A

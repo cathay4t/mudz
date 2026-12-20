@@ -17,6 +17,7 @@ default = ["dns-over-https", "dns-over-tls"]
 dns-over-https = [
     "dep:data-encoding",
     "dep:http-body-util",
+    "dep:httpdate",
     "dep:hyper",
     "dep:hyper-rustls",
     "dep:hyper-util",
@@ -32,6 +33,7 @@ dns-over-tls = [
 data-encoding = { workspace = true, optional = true }
 futures-util.workspace = true
 http-body-util = { workspace = true, optional = true }
+httpdate = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-rustls = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }

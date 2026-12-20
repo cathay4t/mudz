@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use data_encoding::BASE64URL_NOPAD;
@@ -329,6 +329,13 @@ impl DohAttemptError {
     /// decision should flip — to retry a single extra time, on the same
     /// server, after refreshing credentials (RFC 8484 §4.2.1). That is the
     /// extension point to touch; the rest of this function stays put.
+    ///
+    /// `406` and `415` are also permanent, but only for *this* server: they
+    /// say the server cannot produce a representation acceptable to the
+    /// client, not that the query is invalid. The group fans out to every
+    /// configured upstream, and a named group which cannot answer is retried
+    /// through the fallback group, so even a single-upstream group switches
+    /// servers.
     fn http(status: hyper::StatusCode, retry_after: Option<Duration>) -> Self {
         let retryable = status == hyper::StatusCode::TOO_MANY_REQUESTS
             || status.is_server_error();
@@ -358,17 +365,23 @@ pub(crate) fn is_transport_error(error: &MudzError) -> bool {
     matches!(error.kind, ErrorKind::Timeout | ErrorKind::Bug)
 }
 
-/// Parse an integer-seconds `Retry-After` header; HTTP-date forms are
-/// ignored and treated as no delay.
+/// Parse a `Retry-After` header (RFC 9110 §10.2.3).
+///
+/// Both forms are accepted: delay-seconds and an HTTP-date in any of the
+/// three formats HTTP recipients must understand (IMF-fixdate, obsolete
+/// RFC 850, and ANSI C asctime). A date in the past means the server is
+/// ready for a retry now, so it yields a zero delay. A malformed value is
+/// treated like an absent header.
 fn parse_retry_after(headers: &hyper::HeaderMap) -> Option<Duration> {
-    headers
-        .get(header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(Duration::from_secs)
+    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(
+        date.duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
 /// Sends one DoH request over the given connection pool and validates the

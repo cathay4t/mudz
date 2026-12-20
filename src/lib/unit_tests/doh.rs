@@ -272,6 +272,43 @@ fn test_doh_retry_after_parsing() {
 }
 
 #[test]
+fn test_doh_retry_after_http_date() {
+    let mut headers = hyper::HeaderMap::new();
+
+    let future = SystemTime::now() + Duration::from_secs(30);
+    headers.insert(
+        header::RETRY_AFTER,
+        httpdate::fmt_http_date(future).parse().unwrap(),
+    );
+    let delay = parse_retry_after(&headers).expect("HTTP-date must parse");
+    assert!(
+        (Duration::from_secs(20)..=Duration::from_secs(30)).contains(&delay),
+        "unexpected Retry-After delay: {delay:?}"
+    );
+
+    // A date in the past means "retry now", not "ignore the header". All
+    // three HTTP-date formats are accepted.
+    for date in [
+        "Sun, 06 Nov 1994 08:49:37 GMT",  // IMF-fixdate
+        "Sunday, 06-Nov-94 08:49:37 GMT", // obsolete RFC 850
+        "Sun Nov  6 08:49:37 1994",       // ANSI C asctime
+    ] {
+        headers.insert(header::RETRY_AFTER, date.parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::ZERO),
+            "date {date} must be accepted"
+        );
+    }
+
+    headers.insert(
+        header::RETRY_AFTER,
+        "Sun, 31 Feb 2030 00:00:00 GMT".parse().unwrap(),
+    );
+    assert_eq!(parse_retry_after(&headers), None);
+}
+
+#[test]
 fn test_doh_address_rotation_wraps() {
     assert_eq!(rotated_address_index(0, 0, 3), 0);
     assert_eq!(rotated_address_index(2, 1, 3), 0);
