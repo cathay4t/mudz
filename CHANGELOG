@@ -1,37 +1,31 @@
 # Changelog
-## [Unreleased]
+## [0.2.0] - 2026-12-20
 ### Breaking changes
- - Configuration files are now YAML parsed with `rmsd_yaml`; TOML
-   configuration is no longer supported. The example file is now
-   `mudz.config.example.yml`, and the daemon reads
-   `/etc/mudz/mudz.config.yml` by default.
-### New Features
- - library: Embedders can report a host network change (for example a new
-   default gateway) through `MudzServer::notifier()`, so upstream groups
-   which were marked dead are retried by the next query instead of failing
-   fast until their retry backoff elapsed.
- - library: A query routed to a named group which cannot answer (no usable
-   transport, every upstream failed or timed out, or an upstream replied
-   SERVFAIL) is retried through the fallback group instead of answering
-   SERVFAIL. Blocking groups still answer NXDOMAIN, and protocol results
-   such as NXDOMAIN or REFUSED are returned to the client untouched. The
-   matched group and the fallback share one 7s lookup budget, so a client
-   never waits for two full upstream timeouts.
+ - API break: config: replace TOML with YAML using `rmsd_yaml`. (82ca35c)
+ - API break: lib: Mark public API types `#[non_exhaustive]`. (d4d935d)
 
-### Bug Fixes
- - library: SERVFAIL replies are no longer cached. A cached SERVFAIL kept
-   clients failing for the minimum cache TTL after the upstream became
-   reachable again, which defeated the new network-change notification
-   (a group without any usable upstream transport answers a synthetic
-   SERVFAIL).
- - library: DoH `Retry-After` values in HTTP-date form are now honoured
-   instead of ignored. All three HTTP date formats are accepted, and a
-   date in the past retries immediately.
+### New features
+ - lib: Gate DoH and DoT behind Cargo features. (c01cc46)
+ - lib: Bind upstream sockets to configured interface. (0f991b8)
+ - lib: Retry failed matched groups through the fallback group. (bc80376)
+ - lib: Classify permanent DoH refusals (e.g. 401) as `Rejected`. (a6ad66a)
+ - lib: Retry failed upstream groups on network change. (44beb46)
+ - lib: Support DNS over TLS for IP nameservers. (06cdd84)
+
+### Bug fixes
+ - lib: Honour HTTP-date Retry-After values in DoH. (35f1f19)
+ - lib: Reconnect TCP/DoT transports after peer idle close. (0d3f2fb)
+ - lib: Cache failed DoT probes until network change. (3774ccc)
+ - lib: Do not cache SERVFAIL replies. (44beb46)
+ - lib: Reduce resolver idle wakeups and log noise. (2d97851)
+ - doc: Add CHANGELOG. (1814f18)
+
 ## [0.1.0] - 2026-09-13
 ### Breaking changes
  - N/A
-### New Features
+
+### New features
  - Initial release.
 
-### Bug Fixes
- - N/a
+### Bug fixes
+ - N/A
