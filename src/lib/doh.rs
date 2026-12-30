@@ -103,7 +103,8 @@ fn build_http_client(
     // `hyper-rustls` performs the TLS handshake (including ALPN-based
     // HTTP/2 negotiation) on top of the pinned-IP TCP connector.
     let https_connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_provider_and_webpki_roots(crate::tls_crypto_provider())
+        .expect("ring crypto provider supports default TLS protocol versions")
         .https_only()
         .enable_http1()
         .enable_http2()

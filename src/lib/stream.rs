@@ -662,15 +662,18 @@ async fn timeout_handshake(
 ///
 /// Same trust policy as the DoH client: webpki bundled roots (no OS trust
 /// store, so the daemon works in minimal environments). The crypto provider
-/// is the crate's default (ring, per the `rustls` features in Cargo.toml),
-/// which the plain `ClientConfig::builder()` installs/resolves. No client
+/// is explicitly ring, matching the `rustls` features in Cargo.toml. No client
 /// authentication — RFC 7858 does not require it for a public DNS query.
 #[cfg(feature = "dns-over-tls")]
 fn dot_client_config() -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Arc::new(
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(crate::tls_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect(
+                "ring crypto provider supports default TLS protocol versions",
+            )
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth(),
     )

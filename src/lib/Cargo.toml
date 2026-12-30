@@ -21,6 +21,7 @@ dns-over-https = [
     "dep:hyper",
     "dep:hyper-rustls",
     "dep:hyper-util",
+    "dep:rustls",
     "dep:tower-service",
 ]
 dns-over-tls = [

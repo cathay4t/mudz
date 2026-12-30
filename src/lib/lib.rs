@@ -34,6 +34,9 @@
 //! enabled by default. A build without them uses only the plain UDP/TCP
 //! resolver and omits the HTTP and TLS dependency stacks.
 
+#[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+use std::sync::Arc;
+
 mod bind;
 #[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
 mod bootstrap;
@@ -56,6 +59,17 @@ mod retry;
 mod server;
 mod stream;
 mod suspend;
+
+/// Crypto provider shared by the DoT and DoH TLS clients.
+///
+/// The workspace selects `ring` as the rustls provider. rustls 0.23.48
+/// deprecated the ring provider because it lacks post-quantum key exchange;
+/// keep using it until the dependency chain migrates to `aws-lc-rs`.
+#[cfg(any(feature = "dns-over-https", feature = "dns-over-tls"))]
+#[allow(deprecated)]
+pub(crate) fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
 
 pub use self::{
     client::DnsUdpClient,
